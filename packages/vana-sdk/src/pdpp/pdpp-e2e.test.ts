@@ -48,8 +48,10 @@ import {
   InMemoryPdppHeldDataStateStore,
   InMemoryPdppLifecycleCredentials,
   InMemoryPdppSyncCopy,
+  PDPP_DATA_ACCESS_TYPE,
   PdppHeldDataManager,
   PdppLifecycleAgent,
+  PdppProtocolError,
   PdppResourceClient,
   buildAuthorizationRequest,
   buildDataAccessDetail,
@@ -65,6 +67,7 @@ import {
   type PdppAccountExchangeResult,
   type PdppAccountParBody,
   type PdppAuthorizationServerMetadata,
+  type PdppGrant,
   type PdppGrantRef,
   type PdppIssuedGrant,
   type PdppTokenResult,
@@ -428,6 +431,388 @@ describe.skipIf(!PS)(
   },
 );
 
+/**
+ * Account's handoff signer, as Vana Account runs it: an ES256 key whose public
+ * half is served at `/.well-known/pdpp-handoff-jwks.json`, and a compact JWS
+ * over the callback it redirects with.
+ */
+async function accountHandoffSigner(kid = "account-handoff-1") {
+  const pair = (await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const { x, y } = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  const jwks = {
+    keys: [{ kty: "EC", crv: "P-256", x, y, kid, alg: "ES256", use: "sig" }],
+  };
+  const part = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  async function sign(claims: {
+    iss: string;
+    aud: string;
+    sub: string;
+    state: string;
+    pdpp_iss: string;
+    pdpp_resource: string;
+  }): Promise<string> {
+    const iat = Math.floor(Date.now() / 1000);
+    const input = `${part({ alg: "ES256", typ: "pdpp-handoff+jwt", kid })}.${part({ ...claims, iat, exp: iat + 300 })}`;
+    const signature = await crypto.subtle.sign(
+      { name: "ECDSA", hash: "SHA-256" },
+      pair.privateKey,
+      new TextEncoder().encode(input),
+    );
+    return `${input}.${Buffer.from(signature).toString("base64url")}`;
+  }
+  return { jwks, sign };
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** An in-process HTTP server on loopback; `hits` records every path requested. */
+async function listen(
+  handle: (
+    req: IncomingMessage,
+    url: URL,
+  ) => Promise<{
+    status: number;
+    body?: unknown;
+    headers?: Record<string, string>;
+  }>,
+): Promise<{ origin: string; hits: string[]; close: () => Promise<void> }> {
+  const hits: string[] = [];
+  let origin = "";
+  const server: Server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", origin);
+    hits.push(`${req.method} ${url.pathname}`);
+    handle(req, url).then(
+      ({ status, body, headers }) => {
+        res.writeHead(status, {
+          "content-type": "application/json",
+          ...headers,
+        });
+        res.end(body === undefined ? undefined : JSON.stringify(body));
+      },
+      (error: unknown) => {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: String(error) }));
+      },
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return {
+    origin,
+    hits,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      }),
+  };
+}
+
+/**
+ * The handoff over real HTTP, with no Personal Server needed (always runs).
+ * Account (PAR, authorize, JWKS), the owner's Personal Server (AS and RS
+ * metadata, token) and an attacker's server each listen on loopback. The
+ * attacker rewrites `iss` or `resource` in the callback; the SDK refuses it
+ * after fetching only Account's JWKS, before any request to either server.
+ */
+describe("Account handoff assertion over HTTP", () => {
+  const clientId = "https://app.example/client.json";
+  const redirectUri = "https://app.example/callback";
+  const sourceId = "https://registry.pdpp.dev/sources/strava";
+  const policy = { allowLocal: true };
+  let signer: Awaited<ReturnType<typeof accountHandoffSigner>>;
+  let account: Awaited<ReturnType<typeof listen>>;
+  let ps: Awaited<ReturnType<typeof listen>>;
+  let evil: Awaited<ReturnType<typeof listen>>;
+  const pending = new Map<string, PdppAccountParBody>();
+  /** Verifier the PS expects for the one code it issues, per request. */
+  const issued = new Map<string, string>();
+
+  const grantFor = (grantId: string): PdppGrant => ({
+    version: "0.1.0",
+    grant_id: grantId,
+    issued_at: new Date().toISOString(),
+    subject: { id: "sub_pairwise" },
+    client: { client_id: clientId },
+    source: { kind: "connector", id: sourceId },
+    source_declaration: { version: "rev1" },
+    purpose_code: "https://pdpp.dev/purpose/personalization",
+    access_mode: "continuous",
+    streams: [
+      {
+        name: "activities",
+        instance_ids: ["inst_1"],
+        fields: ["id"],
+        required_fields: ["id"],
+      },
+    ],
+  });
+
+  /** A Personal Server's metadata and token endpoint, under `origin`. */
+  const personalServer =
+    (self: () => string, codes: Map<string, string>) =>
+    async (req: IncomingMessage, url: URL) => {
+      const issuer = `${self()}/pdpp/v1`;
+      if (url.pathname === "/.well-known/oauth-authorization-server/pdpp/v1") {
+        return {
+          status: 200,
+          body: {
+            issuer,
+            authorization_endpoint: `${issuer}/authorize`,
+            token_endpoint: `${issuer}/token`,
+            authorization_details_types_supported: [PDPP_DATA_ACCESS_TYPE],
+          },
+        };
+      }
+      if (url.pathname === "/.well-known/oauth-protected-resource") {
+        return {
+          status: 200,
+          body: {
+            resource: self(),
+            authorization_servers: [issuer],
+            pdpp_core_query_base: "/pdpp/v1",
+          },
+        };
+      }
+      if (req.method === "POST" && url.pathname === "/pdpp/v1/token") {
+        const form = new URLSearchParams(await readBody(req));
+        const code = form.get("code") ?? "";
+        if (codes.get(code) !== form.get("code_verifier"))
+          return { status: 400, body: { error: "invalid_grant" } };
+        codes.delete(code);
+        return {
+          status: 200,
+          body: {
+            access_token: `at_${code}`,
+            expires_in: 3600,
+            authorization_details: [
+              { type: PDPP_DATA_ACCESS_TYPE, grant: grantFor(`grt_${code}`) },
+            ],
+          },
+        };
+      }
+      return { status: 404, body: { error: "not_found" } };
+    };
+
+  beforeAll(async () => {
+    signer = await accountHandoffSigner();
+    ps = await listen(personalServer(() => ps.origin, issued));
+    evil = await listen(personalServer(() => evil.origin, new Map()));
+    account = await listen(async (req, url) => {
+      if (url.pathname === "/.well-known/pdpp-handoff-jwks.json") {
+        return { status: 200, body: signer.jwks };
+      }
+      if (req.method === "POST" && url.pathname === "/api/pdpp/par") {
+        const body = JSON.parse(await readBody(req)) as PdppAccountParBody;
+        const requestUri = `urn:ietf:params:oauth:request_uri:${randomBytes(16).toString("base64url")}`;
+        pending.set(requestUri, body);
+        return {
+          status: 201,
+          body: { request_uri: requestUri, expires_in: 600 },
+        };
+      }
+      if (url.pathname === "/pdpp/authorize") {
+        const requestUri = url.searchParams.get("request_uri") ?? "";
+        const body = pending.get(requestUri);
+        pending.delete(requestUri);
+        if (!body || url.searchParams.get("client_id") !== body.client_id)
+          return { status: 400, body: { error: "invalid_request_uri" } };
+        // The owner approves. Account learns the code from the PS (here the
+        // PS is told the verifier the app will present).
+        const code = `code_${randomBytes(8).toString("hex")}`;
+        const back = new URL(body.redirect_uri);
+        const issuer = `${ps.origin}/pdpp/v1`;
+        back.searchParams.set("code", code);
+        back.searchParams.set("state", body.state);
+        back.searchParams.set("iss", issuer);
+        back.searchParams.set("resource", ps.origin);
+        back.searchParams.set(
+          "handoff",
+          await signer.sign({
+            iss: account.origin,
+            aud: body.client_id,
+            sub: requestUri,
+            state: body.state,
+            pdpp_iss: issuer,
+            pdpp_resource: ps.origin,
+          }),
+        );
+        return {
+          status: 302,
+          headers: { location: back.toString() },
+          body: undefined,
+        };
+      }
+      return { status: 404, body: { error: "not_found" } };
+    });
+  });
+
+  afterAll(async () => {
+    await Promise.all([account?.close(), ps?.close(), evil?.close()]);
+  });
+
+  /** Start, let the owner approve, return the session and callback URL. */
+  async function approve() {
+    const started = await startAccountAuthorization({
+      accountOrigin: account.origin,
+      clientId,
+      redirectUri,
+      details: [
+        buildDataAccessDetail({
+          source: { id: sourceId },
+          purpose_code: "https://pdpp.dev/purpose/personalization",
+          access_mode: "continuous",
+          streams: [{ name: "activities", fields: ["*"] }],
+        }),
+      ],
+      policy,
+    });
+    const response = await fetch(started.authorizeUrl, { redirect: "manual" });
+    expect(response.status).toBe(302);
+    const location = new URL(response.headers.get("location")!);
+    issued.set(
+      location.searchParams.get("code")!,
+      started.verifiersBySource[sourceId]!,
+    );
+    return { started, location };
+  }
+
+  const heldData = () =>
+    PdppHeldDataManager.open({ state: new InMemoryPdppHeldDataStateStore() });
+
+  it("verifies Account's signed handoff, then discovers the PS and redeems the code", async () => {
+    const { started, location } = await approve();
+    const callback = parseAccountCallback(
+      location,
+      started.state,
+    ) as PdppAccountCallbackAuthorized;
+    expect(callback.handoff).toMatch(/^[\w-]+\.[\w-]+\.[\w-]+$/);
+    account.hits.length = 0;
+    ps.hits.length = 0;
+    const exchanged = await exchangeAccountCallbackCodes({
+      callback,
+      session: started,
+      verifiersBySource: started.verifiersBySource,
+      clientId,
+      redirectUri,
+      heldData: await heldData(),
+      policy,
+    });
+    expect(account.hits).toEqual(["GET /.well-known/pdpp-handoff-jwks.json"]);
+    expect(ps.hits).toEqual([
+      "GET /.well-known/oauth-authorization-server/pdpp/v1",
+      "GET /.well-known/oauth-protected-resource",
+      "POST /pdpp/v1/token",
+    ]);
+    expect(exchanged.handoff).toMatchObject({
+      iss: account.origin,
+      aud: clientId,
+      sub: started.requestUri,
+      state: started.state,
+      pdpp_iss: `${ps.origin}/pdpp/v1`,
+      pdpp_resource: ps.origin,
+    });
+    expect(exchanged.approved.map((a) => a.sourceId)).toEqual([sourceId]);
+    note(
+      `[handoff-e2e] verified handoff kid ${signer.jwks.keys[0]!.kid}; grant ${exchanged.approved[0]!.tokenResult.grants[0]!.grant.grant_id}`,
+    );
+  });
+
+  for (const [name, param, value] of [
+    ["resource", "resource", () => evil.origin],
+    ["iss", "iss", () => `${evil.origin}/pdpp/v1`],
+    ["iss and resource", "both", () => evil.origin],
+  ] as const) {
+    it(`refuses a callback whose ${name} was rewritten, before any discovery or /token request`, async () => {
+      const { started, location } = await approve();
+      if (param === "both") {
+        location.searchParams.set("iss", `${value()}/pdpp/v1`);
+        location.searchParams.set("resource", value());
+      } else {
+        location.searchParams.set(param, value());
+      }
+      const callback = parseAccountCallback(
+        location,
+        started.state,
+      ) as PdppAccountCallbackAuthorized;
+      account.hits.length = 0;
+      ps.hits.length = 0;
+      evil.hits.length = 0;
+      const rejected = exchangeAccountCallbackCodes({
+        callback,
+        session: started,
+        verifiersBySource: started.verifiersBySource,
+        clientId,
+        redirectUri,
+        heldData: await heldData(),
+        policy,
+      });
+      await expect(rejected).rejects.toBeInstanceOf(PdppProtocolError);
+      await expect(rejected).rejects.toThrow(
+        /handoff pdpp_(iss|resource) does not match/,
+      );
+      expect(account.hits).toEqual(["GET /.well-known/pdpp-handoff-jwks.json"]);
+      expect(evil.hits).toEqual([]);
+      expect(ps.hits).toEqual([]);
+      note(
+        `[handoff-e2e] rewritten ${name} refused; PS and attacker saw 0 requests`,
+      );
+    });
+  }
+
+  it("refuses a callback with the handoff stripped or its payload altered", async () => {
+    const stripped = await approve();
+    stripped.location.searchParams.delete("handoff");
+    const altered = await approve();
+    const [h, , sig] = altered.location.searchParams.get("handoff")!.split(".");
+    const claims = JSON.parse(
+      Buffer.from(
+        altered.location.searchParams.get("handoff")!.split(".")[1]!,
+        "base64url",
+      ).toString("utf8"),
+    ) as Record<string, unknown>;
+    claims.pdpp_resource = evil.origin;
+    altered.location.searchParams.set(
+      "handoff",
+      `${h}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.${sig}`,
+    );
+    altered.location.searchParams.set("resource", evil.origin);
+    ps.hits.length = 0;
+    evil.hits.length = 0;
+    for (const [{ started, location }, message] of [
+      [stripped, /no handoff/],
+      [altered, /signature does not verify/],
+    ] as const) {
+      await expect(
+        exchangeAccountCallbackCodes({
+          callback: parseAccountCallback(
+            location,
+            started.state,
+          ) as PdppAccountCallbackAuthorized,
+          session: started,
+          verifiersBySource: started.verifiersBySource,
+          clientId,
+          redirectUri,
+          heldData: await heldData(),
+          policy,
+        }),
+      ).rejects.toThrow(message);
+    }
+    expect(ps.hits).toEqual([]);
+    expect(evil.hits).toEqual([]);
+  });
+});
+
 async function peek(response: Response): Promise<string> {
   return response.ok
     ? ""
@@ -442,7 +827,8 @@ async function peek(response: Response): Promise<string> {
  * Account runs in-process over HTTP and keeps to the Account wire contract:
  * `POST /api/pdpp/par` (single-use `request_uri`), then
  * `GET /pdpp/authorize?client_id=…&request_uri=…` answers with a 302 to
- * `redirect_uri`. Owner approval of a source goes through the real Personal
+ * `redirect_uri`, an approval carrying an ES256 `handoff` JWS whose key is at
+ * `/.well-known/pdpp-handoff-jwks.json`. Every exchange verifies it. Owner approval of a source goes through the real Personal
  * Server's owner API (authorize, review, approve), the way Account does; a
  * declined source never reaches the PS. Everything after the redirect (code
  * exchange, records, lifecycle, revoke with delete, erasure) runs against the
@@ -489,6 +875,9 @@ describe.skipIf(!PS)(
       decisions: new Map<string, "approve" | "deny">(),
       /** Codes the PS issued, by source, for the last authorize. */
       issuedCodes: new Map<string, string>(),
+      signer: undefined as
+        | Awaited<ReturnType<typeof accountHandoffSigner>>
+        | undefined,
     };
 
     async function readJson(req: IncomingMessage): Promise<unknown> {
@@ -597,11 +986,23 @@ describe.skipIf(!PS)(
           Buffer.from(JSON.stringify(results)).toString("base64url"),
         );
       }
+      back.searchParams.set(
+        "handoff",
+        await account.signer!.sign({
+          iss: account.origin,
+          aud: body.client_id,
+          sub: requestUri,
+          state: body.state,
+          pdpp_iss: issuer,
+          pdpp_resource: PS!,
+        }),
+      );
       return back.toString();
     }
 
     beforeAll(async () => {
       account.as = await discoverPdppAuthorizationServer(issuer, { policy });
+      account.signer = await accountHandoffSigner();
       account.server = createServer((req, res) => {
         const url = new URL(req.url ?? "/", account.origin);
         const send = (
@@ -644,6 +1045,13 @@ describe.skipIf(!PS)(
                 expiresAt: Date.now() + 600_000,
               });
               send(201, { request_uri: requestUri, expires_in: 600 });
+              return;
+            }
+            if (
+              req.method === "GET" &&
+              url.pathname === "/.well-known/pdpp-handoff-jwks.json"
+            ) {
+              send(200, account.signer!.jwks);
               return;
             }
             if (req.method === "GET" && url.pathname === "/pdpp/authorize") {
@@ -848,6 +1256,7 @@ describe.skipIf(!PS)(
         issuer,
         resource: PS,
         grants: [{ code: account.issuedCodes.get(sourceId) }],
+        handoff: expect.stringMatching(/^[\w-]+\.[\w-]+\.[\w-]+$/),
       });
       expect(() => parseAccountCallback(location, "another_state")).toThrow(
         /does not match/,
@@ -858,11 +1267,18 @@ describe.skipIf(!PS)(
       });
       const exchanged = await exchangeAccountCallbackCodes({
         callback,
+        session: started,
         verifiersBySource: started.verifiersBySource,
         clientId,
         redirectUri,
         heldData,
         policy,
+      });
+      expect(exchanged.handoff).toMatchObject({
+        iss: account.origin,
+        sub: started.requestUri,
+        pdpp_iss: issuer,
+        pdpp_resource: PS,
       });
       expect(exchanged.approved.map((a) => a.sourceId)).toEqual([sourceId]);
       expect(exchanged.denied).toEqual([]);
@@ -913,6 +1329,7 @@ describe.skipIf(!PS)(
         heldData,
         policy,
         expectedIssuer: issuer,
+        session: started,
       });
       expect(exchanged.approved.map((a) => a.sourceId)).toEqual([sourceId]);
       expect(exchanged.denied).toEqual([
@@ -947,6 +1364,45 @@ describe.skipIf(!PS)(
       );
       expect(callback).toEqual({ kind: "denied", error: "access_denied" });
       note("[account-e2e] full denial: access_denied with state");
+    });
+
+    it("D. a callback whose resource was rewritten is refused before the PS is contacted", async () => {
+      const started = await startAccountAuthorization({
+        accountOrigin: account.origin,
+        clientId,
+        redirectUri,
+        details: [detailFor(sourceId)],
+        policy,
+      });
+      account.decisions = new Map([[sourceId, "approve"]]);
+      const location = new URL(await ownerVisits(started));
+      location.searchParams.set("resource", "http://127.0.0.1:9");
+      const callback = parseAccountCallback(
+        location,
+        started.state,
+      ) as PdppAccountCallbackAuthorized;
+      const requested: string[] = [];
+      await expect(
+        exchangeAccountCallbackCodes({
+          callback,
+          session: started,
+          verifiersBySource: started.verifiersBySource,
+          clientId,
+          redirectUri,
+          heldData: await PdppHeldDataManager.open({
+            state: new InMemoryPdppHeldDataStateStore(),
+          }),
+          policy,
+          fetch: async (input, init) => {
+            requested.push(String(input));
+            return globalThis.fetch(input, init);
+          },
+        }),
+      ).rejects.toThrow(/handoff pdpp_resource does not match/);
+      expect(requested).toEqual([
+        `${account.origin}/.well-known/pdpp-handoff-jwks.json`,
+      ]);
+      note("[account-e2e] rewritten resource refused; the PS saw no request");
     });
   },
 );

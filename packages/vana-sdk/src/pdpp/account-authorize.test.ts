@@ -10,6 +10,8 @@ import {
   grantRefOf,
   parseAccountCallback,
   startAccountAuthorization,
+  verifyAccountHandoff,
+  type PdppAccountHandoffClaims,
   type PdppAccountParBody,
   type PdppAccountCallbackAuthorized,
   type PdppDataAccessDetail,
@@ -49,6 +51,47 @@ async function s256(verifier: string): Promise<string> {
 
 const b64url = (value: unknown) =>
   Buffer.from(JSON.stringify(value)).toString("base64url");
+
+/** Account's handoff signer: an ES256 key pair and its JWKS. */
+async function handoffSigner(kid = "handoff-1") {
+  const pair = (await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const { x, y } = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  const jwk = { kty: "EC", crv: "P-256", x, y, kid, alg: "ES256", use: "sig" };
+  async function sign(
+    claims: object,
+    header: Record<string, unknown> = {},
+  ): Promise<string> {
+    const input = `${b64url({ alg: "ES256", typ: "pdpp-handoff+jwt", kid, ...header })}.${b64url(claims)}`;
+    const signature = await crypto.subtle.sign(
+      { name: "ECDSA", hash: "SHA-256" },
+      pair.privateKey,
+      new TextEncoder().encode(input),
+    );
+    return `${input}.${Buffer.from(signature).toString("base64url")}`;
+  }
+  return { jwk, jwks: { keys: [jwk] }, sign };
+}
+
+const NOW_S = 1_800_000_000;
+const REQUEST_URI = "urn:ietf:params:oauth:request_uri:req_1";
+
+const handoffClaims = (
+  over: Partial<PdppAccountHandoffClaims> = {},
+): PdppAccountHandoffClaims => ({
+  iss: "https://account.vana.example",
+  aud: "https://app.example/client.json",
+  sub: REQUEST_URI,
+  state: "s1",
+  pdpp_iss: "https://ps.example/pdpp/v1",
+  pdpp_resource: "https://ps.example",
+  iat: NOW_S - 5,
+  exp: NOW_S + 300,
+  ...over,
+});
 
 /** Captures the PAR call and answers it. */
 function parServer(
@@ -643,5 +686,421 @@ describe("exchangeAccountCallbackCodes", () => {
         fetch: ps.fetch,
       }),
     ).rejects.toThrow(/allowLocal/);
+  });
+});
+
+describe("verifyAccountHandoff", () => {
+  const JWKS_URL = `${ACCOUNT}/.well-known/pdpp-handoff-jwks.json`;
+
+  async function setup(jwksBody?: unknown, status = 200) {
+    const signer = await handoffSigner();
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      calls.push({ url: String(input), init: init! });
+      if (String(input) === JWKS_URL)
+        return json(jwksBody ?? signer.jwks, status);
+      throw new Error(`unexpected request ${String(input)}`);
+    };
+    const input = (handoff: string) => ({
+      handoff,
+      accountOrigin: ACCOUNT,
+      clientId: CLIENT_ID,
+      requestUri: REQUEST_URI,
+      state: "s1",
+      issuer: ISSUER,
+      resource: PS,
+      fetch,
+      now: () => NOW_S * 1000,
+    });
+    return { signer, calls, fetch, input };
+  }
+
+  it("verifies a handoff Account signed and returns its claims", async () => {
+    const { signer, calls, input } = await setup();
+    const claims = await verifyAccountHandoff(
+      input(await signer.sign(handoffClaims())),
+    );
+    expect(claims).toEqual(handoffClaims());
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(JWKS_URL);
+    expect(calls[0]!.init.redirect).toBe("error");
+    // A trailing slash on the origin is the same Account.
+    await expect(
+      verifyAccountHandoff({
+        ...input(await signer.sign(handoffClaims())),
+        accountOrigin: `${ACCOUNT}/`,
+      }),
+    ).resolves.toMatchObject({ iss: ACCOUNT });
+  });
+
+  it("refuses every claim that does not match the callback or the session", async () => {
+    const { signer, input } = await setup();
+    for (const over of [
+      { iss: "https://evil.example" },
+      { iss: `${ACCOUNT}/` },
+      { aud: "https://other.example/client.json" },
+      { sub: "urn:ietf:params:oauth:request_uri:other" },
+      { state: "s2" },
+      { pdpp_iss: "https://evil.example/pdpp/v1" },
+      { pdpp_resource: "https://evil.example" },
+    ]) {
+      const name = Object.keys(over)[0]!;
+      await expect(
+        verifyAccountHandoff(input(await signer.sign(handoffClaims(over)))),
+      ).rejects.toThrow(new RegExp(`handoff ${name} does not match`));
+    }
+    // A signed handoff answers only the callback it was minted for.
+    const handoff = await signer.sign(handoffClaims());
+    await expect(
+      verifyAccountHandoff({
+        ...input(handoff),
+        resource: "https://evil.example",
+      }),
+    ).rejects.toThrow(/pdpp_resource/);
+    await expect(
+      verifyAccountHandoff({
+        ...input(handoff),
+        issuer: "https://evil.example/pdpp/v1",
+      }),
+    ).rejects.toThrow(/pdpp_iss/);
+  });
+
+  it("refuses a tampered payload or a signature from another key", async () => {
+    const { signer, input } = await setup();
+    const [h, , sig] = (await signer.sign(handoffClaims())).split(".");
+    const forged = `${h}.${b64url(handoffClaims({ pdpp_resource: "https://evil.example" }))}.${sig}`;
+    await expect(
+      verifyAccountHandoff({
+        ...input(forged),
+        resource: "https://evil.example",
+      }),
+    ).rejects.toThrow(/signature does not verify/);
+    const impostor = await handoffSigner();
+    await expect(
+      verifyAccountHandoff(input(await impostor.sign(handoffClaims()))),
+    ).rejects.toThrow(/signature does not verify/);
+  });
+
+  it("refuses a header other than ES256 pdpp-handoff+jwt with a known kid", async () => {
+    const { signer, input } = await setup();
+    const cases: Array<[Record<string, unknown>, RegExp]> = [
+      [{ alg: "none" }, /alg/],
+      [{ alg: "HS256" }, /alg/],
+      [{ typ: "JWT" }, /typ/],
+      [{ kid: undefined }, /kid/],
+      [{ kid: "rotated-away" }, /no handoff signing key/],
+      [{ crit: ["exp"] }, /crit/],
+    ];
+    for (const [header, message] of cases) {
+      await expect(
+        verifyAccountHandoff(input(await signer.sign(handoffClaims(), header))),
+      ).rejects.toThrow(message);
+    }
+  });
+
+  it("refuses an expired or future handoff, within the clock skew", async () => {
+    const { signer, input } = await setup();
+    await expect(
+      verifyAccountHandoff(
+        input(await signer.sign(handoffClaims({ exp: NOW_S - 61 }))),
+      ),
+    ).rejects.toThrow(/expired/);
+    await expect(
+      verifyAccountHandoff(
+        input(await signer.sign(handoffClaims({ iat: NOW_S + 61 }))),
+      ),
+    ).rejects.toThrow(/future/);
+    await expect(
+      verifyAccountHandoff(
+        input(
+          await signer.sign(
+            handoffClaims({ iat: NOW_S + 30, exp: NOW_S - 30 }),
+          ),
+        ),
+      ),
+    ).rejects.toThrow(/before its iat/);
+    await expect(
+      verifyAccountHandoff(
+        input(
+          await signer.sign(
+            handoffClaims({ iat: NOW_S - 120, exp: NOW_S - 30 }),
+          ),
+        ),
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      verifyAccountHandoff(
+        input(await signer.sign(handoffClaims({ iat: NOW_S + 30 }))),
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      verifyAccountHandoff(
+        input(await signer.sign({ ...handoffClaims(), exp: "later" })),
+      ),
+    ).rejects.toThrow(/iat and exp/);
+  });
+
+  it("refuses a handoff that is missing or not a compact JWS, without fetching keys", async () => {
+    const { calls, input } = await setup();
+    for (const [handoff, message] of [
+      ["", /no handoff/],
+      ["a.b", /compact JWS/],
+      ["a.b.c.d", /compact JWS/],
+      ["***.e30.AA", /header is not base64url/],
+      [`${b64url([1])}.e30.AA`, /header is not a JSON object/],
+    ] as const) {
+      await expect(verifyAccountHandoff(input(handoff))).rejects.toThrow(
+        message,
+      );
+    }
+    await expect(
+      verifyAccountHandoff(
+        input(
+          `${b64url({ alg: "ES256", typ: "pdpp-handoff+jwt", kid: "k" })}.e30.AAAA`,
+        ),
+      ),
+    ).rejects.toThrow(/not an ES256 signature/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses an unusable JWKS and a JWKS URL off the Account origin", async () => {
+    const signer = await handoffSigner();
+    const handoff = await signer.sign(handoffClaims());
+    for (const [body, status, message] of [
+      [{ error: "not_found" }, 404, /HTTP 404/],
+      [{ nokeys: true }, 200, /no keys array/],
+      [{ keys: [signer.jwk, signer.jwk] }, 200, /kid twice/],
+      [{ keys: [{ ...signer.jwk, crv: "P-384" }] }, 200, /not an ES256 key/],
+      [{ keys: [{ ...signer.jwk, alg: "RS256" }] }, 200, /not an ES256 key/],
+      [{ keys: [{ ...signer.jwk, use: "enc" }] }, 200, /not an ES256 key/],
+    ] as const) {
+      const { input } = await setup(body, status);
+      const rejected = verifyAccountHandoff(input(handoff));
+      await expect(rejected).rejects.toBeInstanceOf(PdppProtocolError);
+      await expect(rejected).rejects.toThrow(message);
+    }
+    const { calls, input } = await setup();
+    await expect(
+      verifyAccountHandoff({
+        ...input(handoff),
+        jwksUrl: "https://keys.evil.example/jwks.json",
+      }),
+    ).rejects.toThrow(/handoff JWKS URL is not on/);
+    expect(calls).toHaveLength(0);
+    await expect(
+      verifyAccountHandoff({
+        ...input(handoff),
+        accountOrigin: "http://account.vana.example",
+      }),
+    ).rejects.toThrow(PdppProtocolError);
+  });
+});
+
+describe("parseAccountCallback handoff", () => {
+  const iss = encodeURIComponent(ISSUER);
+  const res = encodeURIComponent(PS);
+
+  it("returns the handoff of an approval and refuses a repeated one", () => {
+    expect(
+      parseAccountCallback(
+        `${REDIRECT}?code=c&state=s1&iss=${iss}&resource=${res}&handoff=h.p.s`,
+        "s1",
+      ),
+    ).toEqual({
+      kind: "authorized",
+      issuer: ISSUER,
+      resource: PS,
+      grants: [{ code: "c" }],
+      handoff: "h.p.s",
+    });
+    expect(() =>
+      parseAccountCallback(
+        `${REDIRECT}?code=c&state=s1&iss=${iss}&resource=${res}&handoff=a&handoff=b`,
+        "s1",
+      ),
+    ).toThrow(/repeats handoff/);
+  });
+});
+
+describe("exchangeAccountCallbackCodes with Account's handoff", () => {
+  const JWKS_URL = `${ACCOUNT}/.well-known/pdpp-handoff-jwks.json`;
+  const grant: PdppGrant = {
+    version: "0.1.0",
+    grant_id: "grt_h",
+    issued_at: "2026-12-01T00:00:00Z",
+    subject: { id: "sub_pairwise" },
+    client: { client_id: CLIENT_ID },
+    source: { kind: "connector", id: STRAVA },
+    source_declaration: { version: "rev1" },
+    purpose_code: "https://pdpp.dev/purpose/personalization",
+    access_mode: "continuous",
+    streams: [
+      {
+        name: "activities",
+        instance_ids: ["inst_1"],
+        fields: ["id"],
+        required_fields: ["id"],
+      },
+    ],
+  };
+
+  /** Account's JWKS plus a PS; every URL requested, in order. */
+  async function world() {
+    const signer = await handoffSigner();
+    const requested: string[] = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      requested.push(url);
+      if (url === JWKS_URL) return json(signer.jwks);
+      if (url === `${PS}/.well-known/oauth-authorization-server/pdpp/v1`) {
+        return json({
+          issuer: ISSUER,
+          authorization_endpoint: `${ISSUER}/authorize`,
+          token_endpoint: `${ISSUER}/token`,
+          authorization_details_types_supported: [PDPP_DATA_ACCESS_TYPE],
+        });
+      }
+      if (url === `${PS}/.well-known/oauth-protected-resource`) {
+        return json({
+          resource: PS,
+          authorization_servers: [ISSUER],
+          pdpp_core_query_base: "/pdpp/v1",
+        });
+      }
+      if (url === `${ISSUER}/token`) {
+        const form = new URLSearchParams(String(init!.body));
+        if (form.get("code_verifier") !== "v_strava")
+          return json({ error: "invalid_grant" }, 400);
+        return json({
+          access_token: "at_h",
+          expires_in: 3600,
+          authorization_details: [{ type: PDPP_DATA_ACCESS_TYPE, grant }],
+        });
+      }
+      throw new Error(`unexpected request ${url}`);
+    };
+    return { signer, requested, fetch };
+  }
+
+  const session = {
+    accountOrigin: ACCOUNT,
+    requestUri: REQUEST_URI,
+    state: "s1",
+  };
+  const base = (fetch: typeof globalThis.fetch) => ({
+    verifiersBySource: { [STRAVA]: "v_strava" },
+    clientId: CLIENT_ID,
+    redirectUri: REDIRECT,
+    heldData: new PdppHeldDataManager({
+      state: new InMemoryPdppHeldDataStateStore(),
+    }),
+    fetch,
+    now: () => NOW_S * 1000,
+  });
+  const callbackWith = (
+    handoff: string | undefined,
+    over: Partial<PdppAccountCallbackAuthorized> = {},
+  ): PdppAccountCallbackAuthorized => ({
+    kind: "authorized",
+    issuer: ISSUER,
+    resource: PS,
+    grants: [{ code: "c1" }],
+    ...(handoff !== undefined && { handoff }),
+    ...over,
+  });
+
+  it("verifies the handoff first, then discovers and redeems", async () => {
+    const w = await world();
+    const result = await exchangeAccountCallbackCodes({
+      ...base(w.fetch),
+      callback: callbackWith(await w.signer.sign(handoffClaims())),
+      session,
+    });
+    expect(result.handoff).toEqual(handoffClaims());
+    expect(result.approved.map((a) => a.sourceId)).toEqual([STRAVA]);
+    expect(w.requested[0]).toBe(JWKS_URL);
+    expect(w.requested.at(-1)).toBe(`${ISSUER}/token`);
+    // The same with the session's fields passed one by one.
+    const w2 = await world();
+    await expect(
+      exchangeAccountCallbackCodes({
+        ...base(w2.fetch),
+        callback: callbackWith(await w2.signer.sign(handoffClaims())),
+        accountOrigin: ACCOUNT,
+        requestUri: REQUEST_URI,
+        expectedState: "s1",
+      }),
+    ).resolves.toMatchObject({ handoff: handoffClaims() });
+  });
+
+  it("refuses a callback whose iss or resource was swapped, before contacting either", async () => {
+    const w = await world();
+    const handoff = await w.signer.sign(handoffClaims());
+    for (const over of [
+      { resource: "https://evil.example" },
+      { issuer: "https://evil.example/pdpp/v1" },
+    ]) {
+      await expect(
+        exchangeAccountCallbackCodes({
+          ...base(w.fetch),
+          callback: callbackWith(handoff, over),
+          session,
+        }),
+      ).rejects.toBeInstanceOf(PdppProtocolError);
+    }
+    expect(w.requested.every((url) => url === JWKS_URL)).toBe(true);
+  });
+
+  it("requires a handoff when accountOrigin is set, unless unsigned callbacks are allowed", async () => {
+    const w = await world();
+    await expect(
+      exchangeAccountCallbackCodes({
+        ...base(w.fetch),
+        callback: callbackWith(undefined),
+        session,
+      }),
+    ).rejects.toThrow(/no handoff/);
+    expect(w.requested).toEqual([]);
+    const result = await exchangeAccountCallbackCodes({
+      ...base(w.fetch),
+      callback: callbackWith(undefined),
+      session,
+      allowUnsignedHandoff: true,
+    });
+    expect(result.handoff).toBeUndefined();
+    expect(w.requested).not.toContain(JWKS_URL);
+    // A handoff that is present is checked even then.
+    await expect(
+      exchangeAccountCallbackCodes({
+        ...base(w.fetch),
+        callback: callbackWith(
+          await w.signer.sign(handoffClaims({ state: "s2" })),
+        ),
+        session,
+        allowUnsignedHandoff: true,
+      }),
+    ).rejects.toThrow(/state does not match/);
+  });
+
+  it("requires requestUri and expectedState with accountOrigin, and refuses a conflicting session", async () => {
+    const w = await world();
+    const callback = callbackWith(await w.signer.sign(handoffClaims()));
+    await expect(
+      exchangeAccountCallbackCodes({
+        ...base(w.fetch),
+        callback,
+        accountOrigin: ACCOUNT,
+        expectedState: "s1",
+      }),
+    ).rejects.toThrow(/requestUri and expectedState/);
+    await expect(
+      exchangeAccountCallbackCodes({
+        ...base(w.fetch),
+        callback,
+        session,
+        expectedState: "s9",
+      }),
+    ).rejects.toThrow(/differs from session/);
+    expect(w.requested).toEqual([]);
   });
 });

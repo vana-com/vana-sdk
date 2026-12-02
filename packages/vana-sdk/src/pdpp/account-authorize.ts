@@ -17,6 +17,13 @@
  * RS identifier. Each code is redeemed there with the PKCE verifier of its own
  * source. The flow is app-agnostic: UU API wraps exactly these calls.
  *
+ * An approval also carries `handoff`, an ES256 JWS Account signs over the
+ * callback (`typ: pdpp-handoff+jwt`; claims `iss` Account, `aud` client_id,
+ * `sub` request_uri, `state`, `pdpp_iss`, `pdpp_resource`, `iat`, `exp`), with
+ * its keys at `{accountOrigin}/.well-known/pdpp-handoff-jwks.json`. Nothing
+ * else in the redirect is authenticated, so {@link verifyAccountHandoff} runs
+ * before the app contacts `iss` or `resource`.
+ *
  * The app keeps `state` and `verifiersBySource` from
  * {@link startAccountAuthorization} server-side (or in the session) until the
  * callback; they are never put in a URL.
@@ -103,6 +110,8 @@ export interface PdppAccountAuthorization {
   verifiersBySource: Record<string, string>;
   clientId: string;
   redirectUri: string;
+  /** The canonical Account origin the request went to; the handoff's `iss`. */
+  accountOrigin: string;
 }
 
 function withSignal(ms: number): { signal?: AbortSignal } {
@@ -261,6 +270,7 @@ export async function startAccountAuthorization(
     verifiersBySource,
     clientId: input.clientId,
     redirectUri: input.redirectUri,
+    accountOrigin: origin,
   };
 }
 
@@ -291,6 +301,8 @@ export interface PdppAccountCallbackAuthorized {
   /** The Personal Server RS identifier. */
   resource: string;
   grants: Array<PdppAccountApprovedCode | PdppAccountDeniedSource>;
+  /** Account's signed handoff assertion; see {@link verifyAccountHandoff}. */
+  handoff?: string;
 }
 
 export type PdppAccountCallback =
@@ -387,19 +399,303 @@ export function parseAccountCallback(
   if (!resource) throw new PdppProtocolError("callback carries no resource");
   const code = one("code");
   const results = one("results");
+  const handoff = one("handoff");
   if (code !== undefined && results !== undefined) {
     throw new PdppProtocolError("callback carries both code and results");
   }
-  if (code) return { kind: "authorized", issuer, resource, grants: [{ code }] };
+  const signed = handoff ? { handoff } : {};
+  if (code) {
+    return {
+      kind: "authorized",
+      issuer,
+      resource,
+      grants: [{ code }],
+      ...signed,
+    };
+  }
   if (results) {
     return {
       kind: "authorized",
       issuer,
       resource,
       grants: parseResults(results),
+      ...signed,
     };
   }
   throw new PdppProtocolError("callback carries neither code nor results");
+}
+
+/** The JWS `typ` of Account's handoff assertion. */
+export const PDPP_HANDOFF_JWT_TYPE = "pdpp-handoff+jwt";
+
+/** Where Account publishes the handoff signing keys, under its origin. */
+export const PDPP_HANDOFF_JWKS_PATH = "/.well-known/pdpp-handoff-jwks.json";
+
+/** Default leeway, in seconds, for the handoff's `iat` and `exp`. */
+export const PDPP_HANDOFF_CLOCK_SKEW_SECONDS = 60;
+
+/** The verified claims of Account's handoff assertion. */
+export interface PdppAccountHandoffClaims {
+  iss: string;
+  aud: string;
+  sub: string;
+  state: string;
+  pdpp_iss: string;
+  pdpp_resource: string;
+  iat: number;
+  exp: number;
+}
+
+export interface VerifyAccountHandoffInput {
+  /** The compact JWS from the callback's `handoff` parameter. */
+  handoff: string;
+  /** The Account origin the app sent the owner to; must equal the `iss` claim. */
+  accountOrigin: string;
+  /** Must equal the `aud` claim. */
+  clientId: string;
+  /** The PAR `request_uri`; must equal the `sub` claim. */
+  requestUri: string;
+  /** The state the app kept; must equal the `state` claim. */
+  state: string;
+  /** The callback's `iss`; must equal the `pdpp_iss` claim. */
+  issuer: string;
+  /** The callback's `resource`; must equal the `pdpp_resource` claim. */
+  resource: string;
+  /** Defaults to `{accountOrigin}/.well-known/pdpp-handoff-jwks.json`; must pass {@link assertPdppEndpoint} against `accountOrigin`. */
+  jwksUrl?: string;
+  fetch?: Fetch;
+  /** Endpoint policy for `accountOrigin` and the JWKS URL. */
+  policy?: PdppEndpointPolicy;
+  /** Current time in milliseconds; defaults to `Date.now`. */
+  now?: () => number;
+  /** Leeway for `iat` and `exp`; defaults to {@link PDPP_HANDOFF_CLOCK_SKEW_SECONDS}. */
+  clockSkewSeconds?: number;
+}
+
+function base64UrlBytes(text: string, what: string): Uint8Array<ArrayBuffer> {
+  if (text === "" || !/^[A-Za-z0-9_-]+$/.test(text)) {
+    throw new PdppProtocolError(`handoff ${what} is not base64url`);
+  }
+  const padded = text.replace(/-/g, "+").replace(/_/g, "/");
+  let binary: string;
+  try {
+    binary = atob(padded + "=".repeat((4 - (padded.length % 4)) % 4));
+  } catch {
+    throw new PdppProtocolError(`handoff ${what} is not base64url`);
+  }
+  return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+}
+
+function jsonObjectOf(
+  bytes: Uint8Array,
+  what: string,
+): Record<string, unknown> {
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    throw new PdppProtocolError(`handoff ${what} is not JSON`);
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new PdppProtocolError(`handoff ${what} is not a JSON object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+async function handoffKey(
+  url: string,
+  kid: string,
+  doFetch: Fetch,
+): Promise<CryptoKey> {
+  let response: Response;
+  try {
+    response = await doFetch(url, {
+      headers: { Accept: "application/json" },
+      redirect: PDPP_FETCH_REDIRECT,
+      ...withSignal(PDPP_REQUEST_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new PdppProtocolError(
+      `handoff JWKS could not be fetched: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!response.ok) {
+    throw new PdppProtocolError(
+      `handoff JWKS could not be fetched: HTTP ${response.status}`,
+    );
+  }
+  let jwks: unknown;
+  try {
+    jwks = await response.json();
+  } catch {
+    throw new PdppProtocolError("handoff JWKS is not JSON");
+  }
+  const keys = (jwks as { keys?: unknown } | null)?.keys;
+  if (!Array.isArray(keys)) {
+    throw new PdppProtocolError("handoff JWKS has no keys array");
+  }
+  const matching = keys.filter(
+    (k: unknown) => (k as { kid?: unknown } | null)?.kid === kid,
+  ) as Array<Record<string, unknown>>;
+  if (matching.length !== 1) {
+    throw new PdppProtocolError(
+      matching.length === 0
+        ? "no handoff signing key matches the kid"
+        : "the handoff JWKS lists the kid twice",
+    );
+  }
+  const jwk = matching[0]!;
+  if (
+    jwk.kty !== "EC" ||
+    jwk.crv !== "P-256" ||
+    typeof jwk.x !== "string" ||
+    typeof jwk.y !== "string" ||
+    (jwk.alg !== undefined && jwk.alg !== "ES256") ||
+    (jwk.use !== undefined && jwk.use !== "sig")
+  ) {
+    throw new PdppProtocolError("the handoff signing key is not an ES256 key");
+  }
+  try {
+    return await globalThis.crypto.subtle.importKey(
+      "jwk",
+      { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, ext: true },
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    );
+  } catch {
+    throw new PdppProtocolError("the handoff signing key does not import");
+  }
+}
+
+/**
+ * Verify Vana Account's signed handoff assertion against the callback it came
+ * with and the app's own session.
+ *
+ * Checks the compact JWS header (`alg: ES256`, `typ: pdpp-handoff+jwt`, a
+ * `kid`), the ES256 signature with the matching key from Account's JWKS
+ * (fetched with `redirect: "error"` from a URL that passes
+ * {@link assertPdppEndpoint}), then every claim: `iss` is the canonical
+ * `accountOrigin`, `aud` the client, `sub` the request_uri, `state` the app's
+ * state, `pdpp_iss` and `pdpp_resource` the callback's `iss` and `resource`,
+ * and `iat`/`exp` within the clock skew. Throws {@link PdppProtocolError} on
+ * any failure, so the callback's `iss` and `resource` are never contacted.
+ */
+export async function verifyAccountHandoff(
+  input: VerifyAccountHandoffInput,
+): Promise<PdppAccountHandoffClaims> {
+  const policy = input.policy ?? {};
+  const origin = accountOriginOf(input.accountOrigin, policy);
+  for (const [name, value] of [
+    ["clientId", input.clientId],
+    ["requestUri", input.requestUri],
+    ["state", input.state],
+    ["issuer", input.issuer],
+    ["resource", input.resource],
+  ] as const) {
+    if (typeof value !== "string" || value === "") {
+      throw new TypeError(`${name} is required to verify the handoff`);
+    }
+  }
+  if (typeof input.handoff !== "string" || input.handoff === "") {
+    throw new PdppProtocolError("callback carries no handoff");
+  }
+  const parts = input.handoff.split(".");
+  if (parts.length !== 3) {
+    throw new PdppProtocolError("handoff is not a compact JWS");
+  }
+  const [encodedHeader, encodedPayload, encodedSignature] = parts as [
+    string,
+    string,
+    string,
+  ];
+  const header = jsonObjectOf(
+    base64UrlBytes(encodedHeader, "header"),
+    "header",
+  );
+  if (header.alg !== "ES256") {
+    throw new PdppProtocolError("handoff alg is not ES256");
+  }
+  if (header.typ !== PDPP_HANDOFF_JWT_TYPE) {
+    throw new PdppProtocolError(`handoff typ is not ${PDPP_HANDOFF_JWT_TYPE}`);
+  }
+  if (typeof header.kid !== "string" || header.kid === "") {
+    throw new PdppProtocolError("handoff header has no kid");
+  }
+  if (header.crit !== undefined) {
+    throw new PdppProtocolError("handoff header carries crit");
+  }
+  const payloadBytes = base64UrlBytes(encodedPayload, "payload");
+  const signature = base64UrlBytes(encodedSignature, "signature");
+  if (signature.length !== 64) {
+    throw new PdppProtocolError("handoff signature is not an ES256 signature");
+  }
+
+  const jwksUrl = assertPdppEndpoint(
+    input.jwksUrl ?? `${origin}${PDPP_HANDOFF_JWKS_PATH}`,
+    origin,
+    "handoff JWKS URL",
+    policy,
+  );
+  const key = await handoffKey(
+    jwksUrl,
+    header.kid,
+    input.fetch ?? globalThis.fetch,
+  );
+  const valid = await globalThis.crypto.subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    key,
+    signature,
+    new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`),
+  );
+  if (!valid) {
+    throw new PdppProtocolError("handoff signature does not verify");
+  }
+
+  const claims = jsonObjectOf(payloadBytes, "payload");
+  const claim = (name: string, value: string) => {
+    if (claims[name] !== value) {
+      throw new PdppProtocolError(
+        `handoff ${name} does not match the callback`,
+      );
+    }
+  };
+  claim("iss", origin);
+  claim("aud", input.clientId);
+  claim("sub", input.requestUri);
+  claim("state", input.state);
+  claim("pdpp_iss", input.issuer);
+  claim("pdpp_resource", input.resource);
+  const { iat, exp } = claims;
+  if (
+    typeof iat !== "number" ||
+    typeof exp !== "number" ||
+    !Number.isFinite(iat) ||
+    !Number.isFinite(exp)
+  ) {
+    throw new PdppProtocolError("handoff has no numeric iat and exp");
+  }
+  const skew = input.clockSkewSeconds ?? PDPP_HANDOFF_CLOCK_SKEW_SECONDS;
+  const nowSeconds = (input.now ?? Date.now)() / 1000;
+  if (exp <= nowSeconds - skew) {
+    throw new PdppProtocolError("handoff has expired");
+  }
+  if (iat > nowSeconds + skew) {
+    throw new PdppProtocolError("handoff iat is in the future");
+  }
+  if (exp < iat) {
+    throw new PdppProtocolError("handoff exp is before its iat");
+  }
+  return {
+    iss: origin,
+    aud: input.clientId,
+    sub: input.requestUri,
+    state: input.state,
+    pdpp_iss: input.issuer,
+    pdpp_resource: input.resource,
+    iat,
+    exp,
+  };
 }
 
 export interface ExchangeAccountCallbackCodesInput {
@@ -415,6 +711,34 @@ export interface ExchangeAccountCallbackCodesInput {
   policy?: PdppEndpointPolicy;
   /** When the app already knows the owner's issuer, a different `iss` is refused (RFC 9207). */
   expectedIssuer?: string;
+  /**
+   * What {@link startAccountAuthorization} returned. Supplies `accountOrigin`,
+   * `requestUri` and `expectedState` unless they are passed directly.
+   */
+  session?: Pick<
+    PdppAccountAuthorization,
+    "accountOrigin" | "requestUri" | "state"
+  >;
+  /**
+   * The Account origin the owner was sent to. When set (directly or through
+   * `session`), the callback's `handoff` is required and verified with
+   * {@link verifyAccountHandoff} before `iss` or `resource` is contacted.
+   */
+  accountOrigin?: string;
+  /** The PAR `request_uri`; required with `accountOrigin`. */
+  requestUri?: string;
+  /** The state the app kept; required with `accountOrigin`. */
+  expectedState?: string;
+  /**
+   * Accept a callback with no `handoff` even though `accountOrigin` is set.
+   * Only for legacy Account deployments and tests; defaults to false. A
+   * `handoff` that is present is verified regardless.
+   */
+  allowUnsignedHandoff?: boolean;
+  /** Overrides the handoff JWKS URL; see {@link VerifyAccountHandoffInput.jwksUrl}. */
+  handoffJwksUrl?: string;
+  /** Clock for the handoff `iat`/`exp` checks, in milliseconds. */
+  now?: () => number;
 }
 
 export interface PdppAccountExchangeResult {
@@ -431,11 +755,18 @@ export interface PdppAccountExchangeResult {
   denied: Array<{ sourceId: string; error: string }>;
   /** Approved sources whose code exchange failed; the others still succeed. */
   failed: Array<{ sourceId: string; error: unknown }>;
+  /** The verified handoff claims, when the callback was checked against Account. */
+  handoff?: PdppAccountHandoffClaims;
 }
 
 /**
  * Discover the owner's AS and RS from the callback and redeem every approved
  * code with its source's PKCE verifier.
+ *
+ * With `accountOrigin` (or `session`), Account's signed `handoff` is verified
+ * first: a callback whose `iss` or `resource` was changed after Account
+ * signed it is refused before any request to either. Without it, the callback
+ * is trusted as parsed (legacy behaviour).
  *
  * Discovery checks the AS metadata names `iss` (Client item 12) and that the
  * RS metadata names `resource` and lists `iss` in `authorization_servers`
@@ -504,6 +835,66 @@ export async function exchangeAccountCallbackCodes(
 
   const policy = input.policy ?? {};
   const fetchOption = input.fetch ? { fetch: input.fetch } : {};
+
+  // Account's signature over the callback, before iss or resource is contacted.
+  const pick = (
+    name: string,
+    direct: string | undefined,
+    fromSession: string | undefined,
+  ): string | undefined => {
+    if (
+      direct !== undefined &&
+      fromSession !== undefined &&
+      direct !== fromSession
+    ) {
+      throw new TypeError(`${name} differs from session.${name}`);
+    }
+    return direct ?? fromSession;
+  };
+  const accountOrigin = pick(
+    "accountOrigin",
+    input.accountOrigin,
+    input.session?.accountOrigin,
+  );
+  const requestUri = pick(
+    "requestUri",
+    input.requestUri,
+    input.session?.requestUri,
+  );
+  const expectedState = pick(
+    "expectedState",
+    input.expectedState,
+    input.session?.state,
+  );
+  let handoff: PdppAccountHandoffClaims | undefined;
+  if (accountOrigin !== undefined) {
+    if (requestUri === undefined || expectedState === undefined) {
+      throw new TypeError(
+        "requestUri and expectedState are required with accountOrigin",
+      );
+    }
+    if (callback.handoff !== undefined || input.allowUnsignedHandoff !== true) {
+      if (callback.handoff === undefined) {
+        throw new PdppProtocolError("callback carries no handoff");
+      }
+      handoff = await verifyAccountHandoff({
+        handoff: callback.handoff,
+        accountOrigin,
+        clientId: input.clientId,
+        requestUri,
+        state: expectedState,
+        issuer: callback.issuer,
+        resource: callback.resource,
+        ...(input.handoffJwksUrl !== undefined && {
+          jwksUrl: input.handoffJwksUrl,
+        }),
+        ...(input.now !== undefined && { now: input.now }),
+        ...fetchOption,
+        policy,
+      });
+    }
+  }
+
   const asMetadata = await discoverPdppAuthorizationServer(callback.issuer, {
     ...fetchOption,
     policy,
@@ -544,5 +935,6 @@ export async function exchangeAccountCallbackCodes(
     approved,
     denied,
     failed,
+    ...(handoff !== undefined && { handoff }),
   };
 }

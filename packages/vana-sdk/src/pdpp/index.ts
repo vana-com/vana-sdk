@@ -12,7 +12,9 @@
  *
  * To get owner consent through Vana Account (one or several sources), use
  * {@link startAccountAuthorization}, {@link parseAccountCallback} and
- * {@link exchangeAccountCallbackCodes}.
+ * {@link exchangeAccountCallbackCodes}; pass the started session so the
+ * callback's signed handoff is checked with {@link verifyAccountHandoff}
+ * before the owner's Personal Server is contacted.
  *
  * @category PDPP
  */

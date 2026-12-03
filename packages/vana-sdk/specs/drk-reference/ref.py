@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""Independent Python reference for the DRK v1 test vectors.
+
+Implemented from spec.md sections 4.1-4.10 only (no SDK TypeScript consulted
+except the pre-existing derive.ts / ecies constants+base to confirm the HKDF
+and ECIES wire formats the spec calls "existing").
+
+Stage 2 (post-quantum amendment, 2026-12-03): stage2() adds delegate ctHash records,
+the delegate-hybrid (secp256k1 + ML-KEM-768) KRS wrap, the hybrid release response,
+key_state v2 and the two-key ReleaseChallenge, from stage2pq/spec.md 4.1, 4.4-4.7,
+drk-spec.md items 11, 15, 16, 19-23 and stage2pq/vector-inputs.json. ML-KEM via kyber-py
+(FIPS 203 final), cross-checked against OpenSSL through `cryptography` when available.
+
+Run:  .venv/bin/python -I ref.py  ->  writes ref-vectors.json next to this file.
+"""
+import hashlib
+import hmac
+import json
+import os
+import sys
+
+import jcs
+from argon2.low_level import Type as Argon2Type, hash_secret_raw, ARGON2_VERSION
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id as CryptoArgon2id
+from cryptography.hazmat.primitives import hashes, padding
+from ecdsa import SECP256k1, SigningKey, VerifyingKey
+from eth_account import Account
+from eth_account.messages import encode_defunct, encode_typed_data
+from eth_keys import keys as eth_keys
+from eth_utils import keccak, to_checksum_address
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+INPUTS = os.path.join(
+    HERE, "..", "stage1", "vector-inputs.json"
+)
+
+
+def unhex(s: str) -> bytes:
+    return bytes.fromhex(s[2:] if s.startswith("0x") else s)
+
+
+def hx(b: bytes) -> str:
+    return b.hex()  # lowercase, no prefix
+
+
+def key_from_index(i: int) -> bytes:
+    """drk-spec item 24: test private key = small integer as a 32-byte big-endian scalar.
+    Derived at load time; never written to any output."""
+    assert isinstance(i, int) and 1 <= i < 2**16
+    return i.to_bytes(32, "big")
+
+
+def address_of(priv: bytes) -> str:
+    return eth_keys.PrivateKey(priv).public_key.to_checksum_address().lower()
+
+
+def sha256(b: bytes) -> bytes:
+    return hashlib.sha256(b).digest()
+
+
+# --------------------------------------------------------------------------
+# 4.1 primitives
+# --------------------------------------------------------------------------
+def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes:
+    """RFC 5869 HKDF-SHA256 (extract+expand), as @noble/hashes hkdf(sha256, ikm, salt, info, len)."""
+    return HKDF(algorithm=hashes.SHA256(), length=length, salt=salt, info=info).derive(ikm)
+
+
+def aes_gcm_encrypt(key: bytes, nonce: bytes, pt: bytes, aad: bytes) -> bytes:
+    """AES-256-GCM, returns ct || tag(16)."""
+    assert len(key) == 32 and len(nonce) == 12
+    return AESGCM(key).encrypt(nonce, pt, aad)
+
+
+def aes_gcm_decrypt(key: bytes, nonce: bytes, ct_tag: bytes, aad: bytes) -> bytes:
+    return AESGCM(key).decrypt(nonce, ct_tag, aad)
+
+
+def argon2id(password: bytes, salt: bytes) -> bytes:
+    """Argon2id, m = 32 MiB, t = 3, p = 1, 32 bytes out, version 0x13."""
+    assert ARGON2_VERSION == 0x13
+    return hash_secret_raw(
+        secret=password,
+        salt=salt,
+        time_cost=3,
+        memory_cost=32 * 1024,  # KiB -> 32 MiB
+        parallelism=1,
+        hash_len=32,
+        type=Argon2Type.ID,
+        version=0x13,
+    )
+
+
+# secp256k1 helpers (pure-python ecdsa)
+def pub_uncompressed(priv: bytes) -> bytes:
+    sk = SigningKey.from_string(priv, curve=SECP256k1)
+    return sk.get_verifying_key().to_string("uncompressed")  # 0x04 || X || Y
+
+
+def ecdh_x(pub65: bytes, priv: bytes) -> bytes:
+    """Raw x coordinate (32 bytes, big-endian) of priv * pub."""
+    vk = VerifyingKey.from_string(pub65, curve=SECP256k1)
+    point = vk.pubkey.point * int.from_bytes(priv, "big")
+    return int(point.x()).to_bytes(32, "big")
+
+
+def aes_cbc_pkcs7_encrypt(key: bytes, iv: bytes, pt: bytes) -> bytes:
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(pt) + padder.finalize()
+    enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    return enc.update(padded) + enc.finalize()
+
+
+def aes_cbc_pkcs7_decrypt(key: bytes, iv: bytes, ct: bytes) -> bytes:
+    dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    padded = dec.update(ct) + dec.finalize()
+    unpadder = padding.PKCS7(128).unpadder()
+    return unpadder.update(padded) + unpadder.finalize()
+
+
+def ecies_encrypt(pub65: bytes, msg: bytes, ephem_priv: bytes, iv: bytes) -> dict:
+    """eccrypto-compatible ECIES with a caller-supplied ephemeral key and IV."""
+    assert pub65[0] == 0x04 and len(pub65) == 65 and len(iv) == 16
+    ephem_pub = pub_uncompressed(ephem_priv)
+    shared_x = ecdh_x(pub65, ephem_priv)
+    kdf = hashlib.sha512(shared_x).digest()
+    enc_key, mac_key = kdf[:32], kdf[32:]
+    ct = aes_cbc_pkcs7_encrypt(enc_key, iv, msg)
+    mac = hmac.new(mac_key, iv + ephem_pub + ct, hashlib.sha256).digest()
+    return {
+        "iv": iv,
+        "ephemPublicKey": ephem_pub,
+        "ciphertext": ct,
+        "mac": mac,
+        "wire": iv + ephem_pub + ct + mac,
+        "sharedX": shared_x,
+        "encKey": enc_key,
+        "macKey": mac_key,
+    }
+
+
+def ecies_decrypt(priv: bytes, wire: bytes) -> bytes:
+    assert len(wire) >= 16 + 65 + 32
+    iv, ephem_pub, ct, mac = wire[:16], wire[16:81], wire[81:-32], wire[-32:]
+    assert ephem_pub[0] == 0x04
+    shared_x = ecdh_x(ephem_pub, priv)
+    kdf = hashlib.sha512(shared_x).digest()
+    enc_key, mac_key = kdf[:32], kdf[32:]
+    expected = hmac.new(mac_key, iv + ephem_pub + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, mac):
+        raise ValueError("MAC mismatch")
+    return aes_cbc_pkcs7_decrypt(enc_key, iv, ct)
+
+
+# Crockford base32 (no check symbol), MSB-first, zero-bit padding, no '=' padding
+CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def crockford_encode(data: bytes) -> str:
+    bits = int.from_bytes(data, "big")
+    nbits = len(data) * 8
+    nchars = -(-nbits // 5)  # ceil; 128 bits -> 26 chars
+    bits <<= nchars * 5 - nbits  # right-pad with zero bits (RFC 4648 style)
+    out = []
+    for i in range(nchars):
+        shift = (nchars - 1 - i) * 5
+        out.append(CROCKFORD[(bits >> shift) & 31])
+    return "".join(out)
+
+
+def crockford_decode(s: str, nbytes: int) -> bytes:
+    s = "".join(ch for ch in s.upper() if ch not in "- \t\r\n")
+    s = s.replace("I", "1").replace("L", "1").replace("O", "0")
+    val = 0
+    for ch in s:
+        val = (val << 5) | CROCKFORD.index(ch)
+    nchars = len(s)
+    val >>= nchars * 5 - nbytes * 8
+    return val.to_bytes(nbytes, "big")
+
+
+def group4(s: str) -> str:
+    return "-".join(s[i : i + 4] for i in range(0, len(s), 4))
+
+
+# EIP-712 helpers
+def eip712_sign(priv: bytes, full_message: dict) -> dict:
+    signable = encode_typed_data(full_message=full_message)
+    digest = keccak(b"\x19" + bytes(signable.version) + bytes(signable.header) + bytes(signable.body))
+    signed = Account.sign_message(signable, private_key=priv)
+    assert signed.message_hash == digest
+    sig = signed.signature.to_bytes() if hasattr(signed.signature, "to_bytes") else bytes(signed.signature)
+    assert len(sig) == 65 and sig[64] in (27, 28)
+    return {
+        "domainSeparator": hx(signable.header),
+        "hashStruct": hx(signable.body),
+        "digest": hx(digest),
+        "signature": "0x" + hx(sig),
+        "r": "0x" + hx(sig[:32]),
+        "s": "0x" + hx(sig[32:64]),
+        "v": sig[64],
+        "_signable": signable,
+    }
+
+
+def manual_eip712_digest(domain: dict, primary: str, type_str: str, encoded_fields: bytes) -> bytes:
+    domain_type = "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+    ds = keccak(
+        keccak(text=domain_type)
+        + keccak(text=domain["name"])
+        + keccak(text=domain["version"])
+        + int(domain["chainId"]).to_bytes(32, "big")
+        + unhex(domain["verifyingContract"]).rjust(32, b"\x00")
+    )
+    hs = keccak(keccak(text=type_str) + encoded_fields)
+    return keccak(b"\x19\x01" + ds + hs), ds, hs
+
+
+# --------------------------------------------------------------------------
+# Stage 2 primitives: ML-KEM-768 (FIPS 203 final, kyber-py) and the hybrid wrap
+# --------------------------------------------------------------------------
+INPUTS_STAGE2 = os.path.join(HERE, "..", "stage2pq", "vector-inputs.json")
+
+DELEGATE_PREFIX = b"vana-drk-delegate/v1"
+HYBRID_ID_PREFIX = b"vana.drk.delegate-hybrid.v1"
+HYBRID_INFO_PREFIX = b"vana-drk-hybrid/v1"
+EK_LEN, KEM_CT_LEN, SS_LEN = 1184, 1088, 32
+
+
+def mlkem768():
+    from kyber_py.ml_kem import ML_KEM_768
+    return ML_KEM_768
+
+
+def mlkem_keygen(seed64: bytes):
+    """FIPS 203 ML-KEM.KeyGen_internal(d, z) with seed = d || z (pinned item 20)."""
+    assert len(seed64) == 64
+    ek, dk = mlkem768()._keygen_internal(seed64[:32], seed64[32:])
+    assert len(ek) == EK_LEN and len(dk) == 2400
+    return ek, dk
+
+
+def mlkem_encaps(ek: bytes, m32: bytes):
+    """FIPS 203 ML-KEM.Encaps_internal(ek, m) -> (kemCt, ss2). kyber-py returns (K, c)
+    and performs the FIPS 203 type + modulus check on ek inside K-PKE.Encrypt."""
+    assert len(ek) == EK_LEN and len(m32) == 32
+    ss, ct = mlkem768()._encaps_internal(ek, m32)
+    assert len(ct) == KEM_CT_LEN and len(ss) == SS_LEN
+    return ct, ss
+
+
+def mlkem_decaps(dk: bytes, ct: bytes) -> bytes:
+    return mlkem768()._decaps_internal(dk, ct)
+
+
+def mlkem_crosscheck_openssl(seed64: bytes, ek: bytes, kem_ct: bytes, ss2: bytes) -> bool:
+    """Second ML-KEM implementation (OpenSSL via `cryptography`): seed d||z must give the
+    same ek, and OpenSSL decapsulation of kyber-py's ciphertext must give the same ss2.
+    Returns False if this cryptography build has no ML-KEM."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mlkem
+        from cryptography.hazmat.primitives import serialization as ser
+    except ImportError:
+        return False
+    sk = mlkem.MLKEM768PrivateKey.from_seed_bytes(seed64)
+    assert sk.public_key().public_bytes(ser.Encoding.Raw, ser.PublicFormat.Raw) == ek
+    assert sk.decapsulate(kem_ct) == ss2
+    return True
+
+
+def hybrid_id(pub65: bytes, kem_pub: bytes) -> bytes:
+    assert len(pub65) == 65 and pub65[0] == 0x04 and len(kem_pub) == EK_LEN
+    return keccak(HYBRID_ID_PREFIX + pub65 + kem_pub)
+
+
+def hybrid_kek(ss1: bytes, ss2: bytes, e65: bytes, kem_ct: bytes, pub65: bytes, kem_pub: bytes):
+    info = HYBRID_INFO_PREFIX + e65 + kem_ct + pub65 + kem_pub
+    assert len(info) == 18 + 65 + 1088 + 65 + 1184
+    return hkdf_sha256(ss1 + ss2, b"vana", info), info
+
+
+def hybrid_wrap(pub65, kem_pub, plaintext, aad, ephem_priv, encaps_seed):
+    """Spec 4.4 delegate-hybrid / pinned item 19, with fixed ephemeral key and encaps seed."""
+    VerifyingKey.from_string(pub65, curve=SECP256k1)  # holder point must be valid
+    e65 = pub_uncompressed(ephem_priv)
+    ss1 = ecdh_x(pub65, ephem_priv)
+    kem_ct, ss2 = mlkem_encaps(kem_pub, encaps_seed)
+    kek, info = hybrid_kek(ss1, ss2, e65, kem_ct, pub65, kem_pub)
+    box = aes_gcm_encrypt(kek, b"\x00" * 12, plaintext, aad)
+    ct = e65 + kem_ct + box
+    return {"e65": e65, "ss1": ss1, "kemCt": kem_ct, "ss2": ss2, "kek": kek, "info": info,
+            "box": box, "ct": ct}
+
+
+def hybrid_unwrap(priv: bytes, dk: bytes, pub65: bytes, kem_pub: bytes, ct: bytes, aad: bytes) -> bytes:
+    assert len(ct) == 65 + KEM_CT_LEN + 88 + 16
+    e65, kem_ct, box = ct[:65], ct[65:65 + KEM_CT_LEN], ct[65 + KEM_CT_LEN:]
+    assert e65[0] == 0x04
+    VerifyingKey.from_string(e65, curve=SECP256k1)
+    ss1 = ecdh_x(e65, priv)
+    ss2 = mlkem_decaps(dk, kem_ct)
+    kek, _ = hybrid_kek(ss1, ss2, e65, kem_ct, pub65, kem_pub)
+    return aes_gcm_decrypt(kek, b"\x00" * 12, box, aad)
+
+
+def stage2(out, inp1, owner, owner20, owner_priv, drk, drk_id, drk_id16, code_nonce, code_ct,
+           domain, ks_types, ks_type_str):
+    with open(INPUTS_STAGE2) as f:
+        inp = json.load(f)
+    inp = {**inp, "ownerAddress": owner}  # placeholder -> derived address, as in Stage 1
+    # Stage 2 inputs are a superset of Stage 1's; every shared value must agree.
+    for k, v in inp1.items():
+        if k != "_comment":
+            assert inp[k] == v, k
+    out["inputsStage2"] = inp
+
+    def aad_for(kind: str, wid: str) -> bytes:
+        return f"vana-drk-wrap/v1|{owner}|{drk_id}|{kind}|{wid}".encode()
+
+    delegate_pt = DELEGATE_PREFIX + owner20 + drk_id16 + drk
+    assert len(delegate_pt) == 88
+
+    def check_pt(pt: bytes):
+        assert pt[:20] == DELEGATE_PREFIX and pt[20:40] == owner20 and pt[40:56] == drk_id16
+        return pt[56:]
+
+    # S1. delegate.server: record wrap with ctHash; ct travels separately ---------
+    server_priv = key_from_index(inp["serverKeyIndex"])
+    server_pub = pub_uncompressed(server_priv)
+    server_did = keccak(b"vana.drk.delegate.v1" + server_pub)
+    enc = ecies_encrypt(server_pub, delegate_pt, key_from_index(inp["eciesEphemeralKeyIndex"]), unhex(inp["eciesIv16"]))
+    assert len(enc["wire"]) == 209
+    assert check_pt(ecies_decrypt(server_priv, enc["wire"])) == drk
+    server_ct_hash = sha256(enc["wire"])
+    server_record = {"kind": "delegate", "id": hx(server_did), "role": "server",
+                     "label": inp["serverLabel"], "pub": hx(server_pub), "ctHash": hx(server_ct_hash)}
+    out["s2_1_delegateServer"] = {
+        "wrap": server_record,
+        "ct": hx(enc["wire"]),
+        "ctLength": len(enc["wire"]),
+        "ctHash": hx(server_ct_hash),
+        "eciesEphemeralKeyIndex": inp["eciesEphemeralKeyIndex"],
+        "eciesEphemeralPublicKey": hx(enc["ephemPublicKey"]),
+        "eciesIv16": hx(enc["iv"]),
+        "plaintext": hx(delegate_pt),
+    }
+
+    # S2. delegate-hybrid KRS wrap ----------------------------------------------
+    krs_priv = key_from_index(inp["krsKeyIndex"])
+    krs_pub = pub_uncompressed(krs_priv)
+    krs_kem_seed = unhex(inp["krsKemSeed64"])
+    krs_ek, krs_dk = mlkem_keygen(krs_kem_seed)
+    krs_hid = hybrid_id(krs_pub, krs_ek)
+    hyb_eph = key_from_index(inp["hybridEphemeralKeyIndex"])
+    krs_aad = aad_for("delegate-hybrid", hx(krs_hid))
+    hw = hybrid_wrap(krs_pub, krs_ek, delegate_pt, krs_aad, hyb_eph, unhex(inp["krsWrapEncapsSeed32"]))
+    assert len(hw["ct"]) == 1257
+    assert mlkem_decaps(krs_dk, hw["kemCt"]) == hw["ss2"]
+    krs_openssl = mlkem_crosscheck_openssl(krs_kem_seed, krs_ek, hw["kemCt"], hw["ss2"])
+    assert check_pt(hybrid_unwrap(krs_priv, krs_dk, krs_pub, krs_ek, hw["ct"], krs_aad)) == drk
+    # negatives: wrong AAD id, altered kemCt (implicit rejection -> GCM tag fails)
+    for bad_ct, bad_aad in ((hw["ct"], aad_for("delegate-hybrid", "00" * 32)),
+                            (hw["ct"][:70] + bytes([hw["ct"][70] ^ 1]) + hw["ct"][71:], krs_aad)):
+        try:
+            hybrid_unwrap(krs_priv, krs_dk, krs_pub, krs_ek, bad_ct, bad_aad)
+            raise AssertionError("hybrid unwrap accepted a bad input")
+        except Exception as e:  # cryptography InvalidTag
+            assert type(e).__name__ == "InvalidTag", e
+    krs_ct_hash = sha256(hw["ct"])
+    krs_record = {"kind": "delegate-hybrid", "id": hx(krs_hid), "role": "krs", "label": inp["krsLabel"],
+                  "pub": hx(krs_pub), "kemPub": hx(krs_ek), "ctHash": hx(krs_ct_hash)}
+    out["s2_2_delegateHybridKrs"] = {
+        "krsPublicKey": hx(krs_pub),
+        "krsKemSeed64": hx(krs_kem_seed),
+        "kemPub": hx(krs_ek),
+        "kemPubLength": len(krs_ek),
+        "kemDkSha256": hx(sha256(krs_dk)),
+        "idPreimagePrefix": HYBRID_ID_PREFIX.decode(),
+        "id": hx(krs_hid),
+        "hybridEphemeralKeyIndex": inp["hybridEphemeralKeyIndex"],
+        "ephemPub65": hx(hw["e65"]),
+        "ss1": hx(hw["ss1"]),
+        "encapsSeed32": hx(unhex(inp["krsWrapEncapsSeed32"])),
+        "kemCt": hx(hw["kemCt"]),
+        "ss2": hx(hw["ss2"]),
+        "hkdfIkm": hx(hw["ss1"] + hw["ss2"]),
+        "hkdfSalt": "vana",
+        "hkdfInfoSha256": hx(sha256(hw["info"])),
+        "hkdfInfoLength": len(hw["info"]),
+        "kek": hx(hw["kek"]),
+        "gcmNonce": "00" * 12,
+        "aad": krs_aad.decode(),
+        "plaintext": hx(delegate_pt),
+        "gcmBox": hx(hw["box"]),
+        "ct": hx(hw["ct"]),
+        "ctLength": len(hw["ct"]),
+        "ctHash": hx(krs_ct_hash),
+        "owner": owner,
+        "drkId": drk_id,
+        "wrap": krs_record,
+    }
+
+    # S3. release response ct -------------------------------------------------------
+    rel_priv = key_from_index(inp["releaseEphemeralKeyIndex"])
+    rel_pub = pub_uncompressed(rel_priv)
+    dev_kem_seed = unhex(inp["deviceKemSeed64"])
+    dev_ek, dev_dk = mlkem_keygen(dev_kem_seed)
+    rel_id = hybrid_id(rel_pub, dev_ek)
+    rel_aad = aad_for("delegate-hybrid", hx(rel_id))
+    rel_sender_eph = key_from_index(inp["releaseSenderEphemeralKeyIndex"])
+    assert rel_sender_eph != hyb_eph  # 4.4: never reuse an ephemeral key across two wraps
+    rw = hybrid_wrap(rel_pub, dev_ek, delegate_pt, rel_aad, rel_sender_eph, unhex(inp["releaseEncapsSeed32"]))
+    assert rw["e65"] != hw["e65"]
+    assert len(rw["ct"]) == 1257
+    assert check_pt(hybrid_unwrap(rel_priv, dev_dk, rel_pub, dev_ek, rw["ct"], rel_aad)) == drk
+    dev_openssl = mlkem_crosscheck_openssl(dev_kem_seed, dev_ek, rw["kemCt"], rw["ss2"])
+    print("ML-KEM cross-check against OpenSSL:", "passed" if (krs_openssl and dev_openssl) else "SKIPPED (no mlkem)")
+    out["s2_3_releaseResponse"] = {
+        "ephemeralPub": hx(rel_pub),
+        "deviceKemSeed64": hx(dev_kem_seed),
+        "ephemeralKemPub": hx(dev_ek),
+        "id": hx(rel_id),
+        "aad": rel_aad.decode(),
+        "releaseSenderEphemeralKeyIndex": inp["releaseSenderEphemeralKeyIndex"],
+        "ephemPub65": hx(rw["e65"]),
+        "ss1": hx(rw["ss1"]),
+        "encapsSeed32": hx(unhex(inp["releaseEncapsSeed32"])),
+        "kemCt": hx(rw["kemCt"]),
+        "ss2": hx(rw["ss2"]),
+        "kek": hx(rw["kek"]),
+        "gcmBox": hx(rw["box"]),
+        "ct": hx(rw["ct"]),
+        "ctLength": len(rw["ct"]),
+        "ctSha256": hx(sha256(rw["ct"])),
+    }
+
+    # S4. key_state v2: code wrap then KRS hybrid wrap -------------------------------
+    root_ver = inp["rootVer"]
+    key_state = {
+        "v": 1,
+        "owner": owner,
+        "rootVer": root_ver,
+        "drkId": drk_id,
+        "streamRoot": inp["streamRoot"],
+        "createdAt": inp["createdAt"],
+        "wraps": [
+            {"kind": "factor:code", "id": "code", "nonce": hx(code_nonce), "ct": hx(code_ct)},
+            krs_record,
+        ],
+    }
+    ks_jcs = jcs.canonicalize(key_state)
+    ks_hash = sha256(ks_jcs)
+    ks_sig = eip712_sign(owner_priv, {"types": ks_types, "primaryType": "KeyState", "domain": domain,
+                                      "message": {"owner": owner, "rootVer": root_ver, "keyStateHash": ks_hash}})
+    md, ds, hs = manual_eip712_digest(domain, "KeyState", ks_type_str,
+                                      owner20.rjust(32, b"\x00") + root_ver.to_bytes(32, "big") + ks_hash)
+    assert hx(md) == ks_sig["digest"] and hx(hs) == ks_sig["hashStruct"]
+    assert Account.recover_message(ks_sig["_signable"], signature=unhex(ks_sig["signature"])).lower() == owner
+    del ks_sig["_signable"]
+    out["s2_4_keyStateV2"] = {
+        "record": key_state,
+        "jcs": ks_jcs.decode(),
+        "jcsBytes": hx(ks_jcs),
+        "keyStateHash": hx(ks_hash),
+        "eip712": {
+            "domain": domain,
+            "typeString": ks_type_str,
+            "message": {"owner": owner, "rootVer": root_ver, "keyStateHash": "0x" + hx(ks_hash)},
+            **ks_sig,
+        },
+        "putBody": {
+            "keyState": key_state,
+            "signature": ks_sig["signature"],
+            "delegateCiphertexts": {hx(krs_hid): hx(hw["ct"])},
+        },
+    }
+
+    # S5. ReleaseChallenge v2 ----------------------------------------------------------
+    rel_nonce = unhex(inp["releaseNonce16"])
+    rel_exp = inp["releaseExp"]
+    rc_types = {
+        "EIP712Domain": ks_types["EIP712Domain"],
+        "ReleaseChallenge": [
+            {"name": "owner", "type": "address"},
+            {"name": "rootVer", "type": "uint64"},
+            {"name": "delegateId", "type": "bytes32"},
+            {"name": "nonce", "type": "bytes16"},
+            {"name": "exp", "type": "uint64"},
+            {"name": "ephemeralPub", "type": "bytes"},
+            {"name": "ephemeralKemPub", "type": "bytes"},
+        ],
+    }
+    rc_msg = {"owner": owner, "rootVer": root_ver, "delegateId": krs_hid, "nonce": rel_nonce,
+              "exp": rel_exp, "ephemeralPub": rel_pub, "ephemeralKemPub": dev_ek}
+    rc_sig = eip712_sign(owner_priv, {"types": rc_types, "primaryType": "ReleaseChallenge",
+                                      "domain": domain, "message": rc_msg})
+    rc_type_str = ("ReleaseChallenge(address owner,uint64 rootVer,bytes32 delegateId,bytes16 nonce,"
+                   "uint64 exp,bytes ephemeralPub,bytes ephemeralKemPub)")
+    rc_fields = (owner20.rjust(32, b"\x00") + root_ver.to_bytes(32, "big") + krs_hid
+                 + rel_nonce.ljust(32, b"\x00") + rel_exp.to_bytes(32, "big")
+                 + keccak(rel_pub) + keccak(dev_ek))
+    md, ds, hs = manual_eip712_digest(domain, "ReleaseChallenge", rc_type_str, rc_fields)
+    assert hx(md) == rc_sig["digest"] and hx(hs) == rc_sig["hashStruct"]
+    assert Account.recover_message(rc_sig["_signable"], signature=unhex(rc_sig["signature"])).lower() == owner
+    del rc_sig["_signable"]
+    out["s2_5_releaseChallengeV2"] = {
+        "eip712": {
+            "domain": domain,
+            "typeString": rc_type_str,
+            "typeHash": hx(keccak(text=rc_type_str)),
+            "message": {
+                "owner": owner,
+                "rootVer": root_ver,
+                "delegateId": "0x" + hx(krs_hid),
+                "nonce": "0x" + hx(rel_nonce),
+                "exp": rel_exp,
+                "ephemeralPub": "0x" + hx(rel_pub),
+                "ephemeralKemPub": "0x" + hx(dev_ek),
+            },
+            "encodedFields": hx(rc_fields),
+            **rc_sig,
+        },
+    }
+
+
+# --------------------------------------------------------------------------
+def main() -> None:
+    with open(INPUTS) as f:
+        inp = json.load(f)
+
+    owner_priv = key_from_index(inp["ownerKeyIndex"])
+    owner = address_of(owner_priv)  # 0x-prefixed lowercase hex (4.1), derived from key 1
+    inp = {**inp, "ownerAddress": owner}  # replace the "<derived ...>" placeholder in the copy
+    owner20 = unhex(owner)
+
+    drk = unhex(inp["drk"])
+    assert len(drk) == 32
+    out: dict = {"_source": "ref.py (independent Python reference, spec.md 4.1-4.10)", "inputs": inp}
+
+    # 1. drkId ---------------------------------------------------------------
+    drk_id16 = sha256(b"vana-drk-id/v1" + drk)[:16]
+    drk_id = hx(drk_id16)
+    out["1_drkId"] = {
+        "preimage": hx(b"vana-drk-id/v1" + drk),
+        "sha256Full": hx(sha256(b"vana-drk-id/v1" + drk)),
+        "drkId": drk_id,
+    }
+
+    # 2. scopeKey -------------------------------------------------------------
+    scope = inp["scope"]
+    scope_key = hkdf_sha256(drk, b"vana", ("scope:" + scope).encode())
+    out["2_scopeKey"] = {"scope": scope, "info": "scope:" + scope, "salt": "vana", "scopeKey": hx(scope_key),
+                         "openpgpPassword": hx(scope_key)}
+
+    # 3. frames ---------------------------------------------------------------
+    magic = bytes([0x56, 0x44, 0x4B, 0x01])
+    frame_pgp = magic + bytes([0x00]) + drk_id16 + b"\x00\x00\x00"
+    frame_stream = magic + bytes([0x01]) + drk_id16 + b"\x00\x00\x00"
+    assert len(frame_pgp) == 24 and len(frame_stream) == 24
+    inner = unhex(inp["frameInnerSample"])
+    out["3_frame"] = {
+        "openpgpFrame": hx(frame_pgp),
+        "streamFrame": hx(frame_stream),
+        "framedOpenpgpObject": hx(frame_pgp + inner),
+        "framedStreamObject": hx(frame_stream + inner),
+        "frameLength": 24,
+    }
+
+    # 4. common AAD -----------------------------------------------------------
+    def aad_for(kind: str, wid: str) -> bytes:
+        return f"vana-drk-wrap/v1|{owner}|{drk_id}|{kind}|{wid}".encode()
+
+    aad_code = aad_for("factor:code", "code")
+    aad_legacy = aad_for("legacy-v1", "legacy-v1")
+    out["4_aad"] = {
+        "factor:code": {"string": aad_code.decode(), "bytes": hx(aad_code)},
+        "legacy-v1": {"string": aad_legacy.decode(), "bytes": hx(aad_legacy)},
+    }
+
+    # 5. recovery code wrap -----------------------------------------------------
+    code16 = unhex(inp["code16"])
+    code_nonce = unhex(inp["codeNonce12"])
+    code_b32 = crockford_encode(code16)
+    assert len(code_b32) == 26
+    assert crockford_decode(group4(code_b32).lower(), 16) == code16
+    code_salt = sha256(f"vana-drk-code/v1|{owner}|{drk_id}".encode())[:16]
+    kek = argon2id(code16, code_salt)
+    # cross-check with a second Argon2id implementation (cryptography/OpenSSL)
+    kek2 = CryptoArgon2id(salt=code_salt, length=32, iterations=3, lanes=1, memory_cost=32 * 1024).derive(code16)
+    assert kek == kek2, "argon2 implementations disagree"
+    code_ct = aes_gcm_encrypt(kek, code_nonce, drk, aad_code)
+    assert aes_gcm_decrypt(kek, code_nonce, code_ct, aad_code) == drk
+    out["5_codeWrap"] = {
+        "code16": hx(code16),
+        "crockfordAlphabet": CROCKFORD,
+        "codeDisplay": group4(code_b32),
+        "codeCompact": code_b32,
+        "saltPreimage": f"vana-drk-code/v1|{owner}|{drk_id}",
+        "codeSalt": hx(code_salt),
+        "argon2": {"type": "id", "version": "0x13", "memoryKiB": 32 * 1024, "iterations": 3, "parallelism": 1, "outLen": 32},
+        "kek": hx(kek),
+        "nonce": hx(code_nonce),
+        "aad": aad_code.decode(),
+        "ct": hx(code_ct),
+        "ctOnly": hx(code_ct[:-16]),
+        "tag": hx(code_ct[-16:]),
+        "wrap": {"kind": "factor:code", "id": "code", "nonce": hx(code_nonce), "ct": hx(code_ct)},
+    }
+
+    # 6. legacy signature + capsule -------------------------------------------
+    msg = inp["legacyMasterKeyMessage"]
+    signed = Account.sign_message(encode_defunct(text=msg), private_key=owner_priv)
+    sig65 = bytes(signed.signature)
+    assert len(sig65) == 65 and sig65[64] in (27, 28)
+    assert Account.recover_message(encode_defunct(text=msg), signature=sig65).lower() == owner
+    capsule_nonce = unhex(inp["capsuleNonce12"])
+    capsule_key = hkdf_sha256(drk, b"vana", b"capsule:legacy-v1")
+    capsule_ct = aes_gcm_encrypt(capsule_key, capsule_nonce, sig65, aad_legacy)
+    assert aes_gcm_decrypt(capsule_key, capsule_nonce, capsule_ct, aad_legacy) == sig65
+    out["6_legacyCapsule"] = {
+        "message": msg,
+        "eip191Digest": hx(signed.message_hash),
+        "signature": "0x" + hx(sig65),
+        "v": sig65[64],
+        # legacy scope key: the existing deriveScopeKey over the raw 65-byte signature (spec 4.3:
+        # "with a 32-byte input instead of a 65-byte one"; item 5/6: raw, un-normalised bytes)
+        "legacyScopeKey": hx(hkdf_sha256(sig65, b"vana", ("scope:" + inp["scope"]).encode())),
+        "capsuleKeyInfo": "capsule:legacy-v1",
+        "capsuleKey": hx(capsule_key),
+        "nonce": hx(capsule_nonce),
+        "aad": aad_legacy.decode(),
+        "ct": hx(capsule_ct),
+        "ctOnly": hx(capsule_ct[:-16]),
+        "tag": hx(capsule_ct[-16:]),
+        "wrap": {"kind": "legacy-v1", "id": "legacy-v1", "nonce": hx(capsule_nonce), "ct": hx(capsule_ct)},
+    }
+
+    # 7. delegate wrap --------------------------------------------------------
+    server_priv = key_from_index(inp["serverKeyIndex"])
+    krs_priv = key_from_index(inp["krsKeyIndex"])
+    server_pub = pub_uncompressed(server_priv)
+    krs_pub = pub_uncompressed(krs_priv)
+    # cross-check pubkeys with eth-keys
+    assert server_pub == b"\x04" + eth_keys.PrivateKey(server_priv).public_key.to_bytes()
+    assert krs_pub == b"\x04" + eth_keys.PrivateKey(krs_priv).public_key.to_bytes()
+
+    def delegate_id(pub65: bytes) -> bytes:
+        return keccak(b"vana.drk.delegate.v1" + pub65)
+
+    server_did = delegate_id(server_pub)
+    krs_did = delegate_id(krs_pub)
+    delegate_pt = b"vana-drk-delegate/v1" + owner20 + drk_id16 + drk
+    assert len(delegate_pt) == 20 + 20 + 16 + 32
+    ephem_priv = key_from_index(inp["eciesEphemeralKeyIndex"])
+    iv = unhex(inp["eciesIv16"])
+    enc = ecies_encrypt(server_pub, delegate_pt, ephem_priv, iv)
+    assert ecies_decrypt(server_priv, enc["wire"]) == delegate_pt
+    # negative: wrong key must fail the MAC
+    try:
+        ecies_decrypt(krs_priv, enc["wire"])
+        raise AssertionError("ECIES decrypt with the wrong key did not fail")
+    except ValueError:
+        pass
+    out["7_delegateWrap"] = {
+        "serverPublicKey": hx(server_pub),
+        "serverAddress": eth_keys.PrivateKey(server_priv).public_key.to_checksum_address().lower(),
+        "serverDelegateId": hx(server_did),
+        "krsPublicKey": hx(krs_pub),
+        "krsAddress": eth_keys.PrivateKey(krs_priv).public_key.to_checksum_address().lower(),
+        "krsDelegateId": hx(krs_did),
+        "delegateIdPreimagePrefix": "vana.drk.delegate.v1",
+        "plaintext": hx(delegate_pt),
+        "plaintextLength": len(delegate_pt),
+        "ecies": {
+            "ephemeralKeyIndex": inp["eciesEphemeralKeyIndex"],
+            "ephemeralPublicKey": hx(enc["ephemPublicKey"]),
+            "iv": hx(iv),
+            "sharedSecretX": hx(enc["sharedX"]),
+            "encKey": hx(enc["encKey"]),
+            "macKey": hx(enc["macKey"]),
+            "ciphertext": hx(enc["ciphertext"]),
+            "ciphertextLength": len(enc["ciphertext"]),
+            "mac": hx(enc["mac"]),
+            "wire": hx(enc["wire"]),
+            "wireLength": len(enc["wire"]),
+        },
+        "wrap": {
+            "kind": "delegate",
+            "id": hx(server_did),
+            "role": "server",
+            "label": "",
+            "pub": hx(server_pub),
+            "ct": hx(enc["wire"]),
+        },
+    }
+
+    # 8. key_state -------------------------------------------------------------
+    root_ver = inp["rootVer"]
+    key_state = {
+        "v": 1,
+        "owner": owner,
+        "rootVer": root_ver,
+        "drkId": drk_id,
+        "streamRoot": inp["streamRoot"],
+        "createdAt": inp["createdAt"],
+        "wraps": [{"kind": "factor:code", "id": "code", "nonce": hx(code_nonce), "ct": "00"}],
+    }
+    ks_jcs = jcs.canonicalize(key_state)
+    ks_hash = sha256(ks_jcs)
+    domain = {
+        "name": inp["domain"]["name"],
+        "version": inp["domain"]["version"],
+        "chainId": inp["chainId"],
+        "verifyingContract": inp["verifyingContract"],
+    }
+    ks_types = {
+        "EIP712Domain": [
+            {"name": "name", "type": "string"},
+            {"name": "version", "type": "string"},
+            {"name": "chainId", "type": "uint256"},
+            {"name": "verifyingContract", "type": "address"},
+        ],
+        "KeyState": [
+            {"name": "owner", "type": "address"},
+            {"name": "rootVer", "type": "uint64"},
+            {"name": "keyStateHash", "type": "bytes32"},
+        ],
+    }
+    ks_msg = {"owner": owner, "rootVer": root_ver, "keyStateHash": ks_hash}
+    ks_sig = eip712_sign(owner_priv, {"types": ks_types, "primaryType": "KeyState", "domain": domain, "message": ks_msg})
+    # manual digest cross-check
+    ks_type_str = "KeyState(address owner,uint64 rootVer,bytes32 keyStateHash)"
+    ks_fields = owner20.rjust(32, b"\x00") + root_ver.to_bytes(32, "big") + ks_hash
+    md, ds, hs = manual_eip712_digest(domain, "KeyState", ks_type_str, ks_fields)
+    assert hx(md) == ks_sig["digest"] and hx(ds) == ks_sig["domainSeparator"] and hx(hs) == ks_sig["hashStruct"]
+    assert Account.recover_message(ks_sig["_signable"], signature=unhex(ks_sig["signature"])).lower() == owner
+    del ks_sig["_signable"]
+    out["8_keyState"] = {
+        "record": key_state,
+        "jcs": ks_jcs.decode(),
+        "jcsBytes": hx(ks_jcs),
+        "keyStateHash": hx(ks_hash),
+        "eip712": {
+            "domain": domain,
+            "domainTypeString": "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+            "typeString": ks_type_str,
+            "message": {"owner": owner, "rootVer": root_ver, "keyStateHash": "0x" + hx(ks_hash)},
+            **ks_sig,
+        },
+    }
+
+    # 8b. key_state with the real code wrap --------------------------------------
+    key_state_b = {
+        "v": 1,
+        "owner": owner,
+        "rootVer": root_ver,
+        "drkId": drk_id,
+        "streamRoot": inp["streamRoot"],
+        "createdAt": inp["createdAt"],
+        "wraps": [{"kind": "factor:code", "id": "code", "nonce": hx(code_nonce), "ct": hx(code_ct)}],
+    }
+    assert len(hx(code_ct)) == 96
+    ks_b_jcs = jcs.canonicalize(key_state_b)
+    ks_b_hash = sha256(ks_b_jcs)
+    ks_b_msg = {"owner": owner, "rootVer": root_ver, "keyStateHash": ks_b_hash}
+    ks_b_sig = eip712_sign(owner_priv, {"types": ks_types, "primaryType": "KeyState", "domain": domain, "message": ks_b_msg})
+    ks_b_fields = owner20.rjust(32, b"\x00") + root_ver.to_bytes(32, "big") + ks_b_hash
+    md, ds, hs = manual_eip712_digest(domain, "KeyState", ks_type_str, ks_b_fields)
+    assert hx(md) == ks_b_sig["digest"] and hx(hs) == ks_b_sig["hashStruct"]
+    assert Account.recover_message(ks_b_sig["_signable"], signature=unhex(ks_b_sig["signature"])).lower() == owner
+    del ks_b_sig["_signable"]
+    out["8b_keyStateRealCodeWrap"] = {
+        "record": key_state_b,
+        "jcs": ks_b_jcs.decode(),
+        "jcsBytes": hx(ks_b_jcs),
+        "keyStateHash": hx(ks_b_hash),
+        "eip712": {
+            "domain": domain,
+            "typeString": ks_type_str,
+            "message": {"owner": owner, "rootVer": root_ver, "keyStateHash": "0x" + hx(ks_b_hash)},
+            **ks_b_sig,
+        },
+    }
+
+    # 9. ReleaseChallenge ------------------------------------------------------
+    rel_priv = key_from_index(inp["releaseEphemeralKeyIndex"])
+    rel_pub = pub_uncompressed(rel_priv)
+    rel_nonce = unhex(inp["releaseNonce16"])
+    rel_exp = inp["releaseExp"]
+    rc_types = {
+        "EIP712Domain": ks_types["EIP712Domain"],
+        "ReleaseChallenge": [
+            {"name": "owner", "type": "address"},
+            {"name": "rootVer", "type": "uint64"},
+            {"name": "delegateId", "type": "bytes32"},
+            {"name": "nonce", "type": "bytes16"},
+            {"name": "exp", "type": "uint64"},
+            {"name": "ephemeralPub", "type": "bytes"},
+        ],
+    }
+    rc_msg = {"owner": owner, "rootVer": root_ver, "delegateId": krs_did, "nonce": rel_nonce, "exp": rel_exp, "ephemeralPub": rel_pub}
+    rc_sig = eip712_sign(owner_priv, {"types": rc_types, "primaryType": "ReleaseChallenge", "domain": domain, "message": rc_msg})
+    rc_type_str = "ReleaseChallenge(address owner,uint64 rootVer,bytes32 delegateId,bytes16 nonce,uint64 exp,bytes ephemeralPub)"
+    rc_fields = (
+        owner20.rjust(32, b"\x00")
+        + root_ver.to_bytes(32, "big")
+        + krs_did
+        + rel_nonce.ljust(32, b"\x00")  # bytes16 is left-aligned (right-padded)
+        + rel_exp.to_bytes(32, "big")
+        + keccak(rel_pub)  # dynamic bytes -> keccak256
+    )
+    md, ds, hs = manual_eip712_digest(domain, "ReleaseChallenge", rc_type_str, rc_fields)
+    assert hx(md) == rc_sig["digest"] and hx(hs) == rc_sig["hashStruct"]
+    assert Account.recover_message(rc_sig["_signable"], signature=unhex(rc_sig["signature"])).lower() == owner
+    del rc_sig["_signable"]
+    out["9_releaseChallenge"] = {
+        "eip712": {
+            "domain": domain,
+            "typeString": rc_type_str,
+            "message": {
+                "owner": owner,
+                "rootVer": root_ver,
+                "delegateId": "0x" + hx(krs_did),
+                "nonce": "0x" + hx(rel_nonce),
+                "exp": rel_exp,
+                "ephemeralPub": "0x" + hx(rel_pub),
+            },
+            "encodedFields": hx(rc_fields),
+            **rc_sig,
+        },
+        "ephemeralKeyIndex": inp["releaseEphemeralKeyIndex"],
+        "ephemeralPublicKey": hx(rel_pub),
+    }
+
+    # ======================================================================
+    # Stage 2 (post-quantum amendment): delegate ct out of the record,
+    # delegate-hybrid KRS wrap, hybrid release response, key_state v2 and
+    # the two-key ReleaseChallenge. Stage 1 keys above are left untouched.
+    # ======================================================================
+    stage2(out, inp, owner, owner20, owner_priv, drk, drk_id, drk_id16, code_nonce, code_ct,
+           domain, ks_types, ks_type_str)
+
+    out_path = os.path.join(HERE, "ref-vectors.json")
+    with open(out_path, "w") as f:
+        json.dump(out, f, indent=2)
+    print("wrote", out_path)
+    print("all self-checks passed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

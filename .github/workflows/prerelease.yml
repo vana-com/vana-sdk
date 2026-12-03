@@ -49,6 +49,13 @@ jobs:
               return;
             }
 
+            if (context.sha !== pull.head.sha) {
+              core.setFailed(
+                `Dispatch ref (${context.ref} @ ${context.sha.slice(0, 7)}) does not match PR #${prNumber} head (${pull.head.ref} @ ${pull.head.sha.slice(0, 7)}). Re-run with --ref ${pull.head.ref} so npm OIDC provenance attests the exact commit being published.`,
+              );
+              return;
+            }
+
             core.setOutput('head_sha', pull.head.sha);
             core.setOutput('dist_tag', `pr-${prNumber}`);
             core.setOutput('version_suffix', `pr.${prNumber}.${pull.head.sha.slice(0, 7)}`);

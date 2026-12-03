@@ -22,8 +22,13 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "lts/*"
-          registry-url: "https://registry.npmjs.org"
           cache: "npm"
+      # npm OIDC Trusted Publishing needs npm 11.5.1 or later. semantic-release
+      # shells out to the npm on PATH, so the bundled npm 10.x is not enough.
+      - name: Use npm with OIDC Trusted Publishing support
+        run: |
+          npm install -g npm@11
+          npm --version
       - name: Install dependencies
         run: npm ci
       - name: Build SDK
@@ -35,6 +40,4 @@ jobs:
           # fails the push (and thus every release). Disable husky in CI here.
           HUSKY: "0"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npx semantic-release

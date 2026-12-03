@@ -24,6 +24,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      # Publishing uses npm OIDC Trusted Publishing: no npm token secret.
+      id-token: write
     steps:
       - name: Resolve PR head
         id: pr
@@ -47,6 +49,13 @@ jobs:
               return;
             }
 
+            if (context.sha !== pull.head.sha) {
+              core.setFailed(
+                `Dispatch ref (${context.ref} @ ${context.sha.slice(0, 7)}) does not match PR #${prNumber} head (${pull.head.ref} @ ${pull.head.sha.slice(0, 7)}). Re-run with --ref ${pull.head.ref} so npm OIDC provenance attests the exact commit being published.`,
+              );
+              return;
+            }
+
             core.setOutput('head_sha', pull.head.sha);
             core.setOutput('dist_tag', `pr-${prNumber}`);
             core.setOutput('version_suffix', `pr.${prNumber}.${pull.head.sha.slice(0, 7)}`);
@@ -60,8 +69,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          registry-url: "https://registry.npmjs.org"
           cache: "npm"
+
+      # npm OIDC Trusted Publishing needs npm 11.5.1 or later. Node 22 ships
+      # npm 10.9.x, which would publish with no token at all.
+      - name: Use npm with OIDC Trusted Publishing support
+        run: |
+          npm install -g npm@11
+          npm --version
 
       - name: Install dependencies
         run: npm ci
@@ -81,13 +96,14 @@ jobs:
           npm publish --tag "${DIST_TAG}" --access public
         env:
           DIST_TAG: ${{ steps.pr.outputs.dist_tag }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   publish-prerelease:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # Publishing uses npm OIDC Trusted Publishing: no npm token secret.
+      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -96,8 +112,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          registry-url: "https://registry.npmjs.org"
           cache: "npm"
+
+      # npm OIDC Trusted Publishing needs npm 11.5.1 or later. Node 22 ships
+      # npm 10.9.x, which would publish with no token at all.
+      - name: Use npm with OIDC Trusted Publishing support
+        run: |
+          npm install -g npm@11
+          npm --version
 
       - name: Install dependencies
         run: npm ci
@@ -109,17 +131,7 @@ jobs:
           SHORT_SHA=$(git rev-parse --short HEAD)
           npm version "${CURRENT_VERSION}-canary.${SHORT_SHA}" --no-git-tag-version --allow-same-version
 
-      - name: Verify npm token
-        run: |
-          npm whoami --registry https://registry.npmjs.org/ || echo "npm whoami failed - token may be invalid"
-          npm view @opendatalabs/vana-sdk version --registry https://registry.npmjs.org/ || echo "Cannot access package"
-          cat ~/.npmrc 2>/dev/null | sed 's/=.*/=<REDACTED>/' || echo "No .npmrc found"
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
       - name: Build and Publish canary pre-release
         run: |
           cd packages/vana-sdk
           NODE_OPTIONS="--max-old-space-size=4096" npm run build && npm publish --tag canary
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

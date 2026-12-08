@@ -11,6 +11,7 @@
  */
 
 import { VanaError } from "../errors";
+import type { PaidReadFailure, PaidReadIdentity } from "./paid-read";
 
 /** Thrown when configuration passed to {@link createDirectDataController} is invalid. */
 export class DirectConfigError extends VanaError {
@@ -89,3 +90,20 @@ export class PaymentRequiredError extends VanaError {
  * existing `instanceof PaymentRequiredError` checks still match.
  */
 export class EscrowBalanceTooLowError extends PaymentRequiredError {}
+
+/** A paid read did not complete. Keep the operation ID and inspect `outcome`. */
+export class PaidReadError extends VanaError {
+  /** The read binding. The reusable payment authorization stays in storage. */
+  public readonly identity: Omit<PaidReadIdentity, "paymentHeader">;
+
+  constructor(
+    message: string,
+    public readonly operationId: string,
+    { paymentHeader: _paymentHeader, ...identity }: PaidReadIdentity,
+    public readonly outcome: PaidReadFailure,
+    public override readonly cause?: unknown,
+  ) {
+    super(message, "DIRECT_PAID_READ_ERROR");
+    this.identity = identity;
+  }
+}

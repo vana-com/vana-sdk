@@ -170,6 +170,15 @@ export {
   type WithdrawAuthorizationMessage,
 } from "./protocol/eip712";
 export {
+  verifyReplicationAcceptance,
+  verifyReplicationDisposition,
+  type ReplicationAcceptance,
+  type ReplicationDisposition,
+  type ReplicationReceiptTrust,
+  type ReplicationAcceptanceVerification,
+  type ReplicationDispositionVerification,
+} from "./protocol/replication-receipts";
+export {
   ENCLAVE_IDENTITY_EVIDENCE_VERSION,
   USER_PS_ID_DOMAIN,
   ENCLAVE_WALLET_PURPOSE,

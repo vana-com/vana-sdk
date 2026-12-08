@@ -29,6 +29,7 @@ import {
 } from "./escrow-payment";
 import {
   EscrowBalanceTooLowError,
+  PaidReadError,
   PaymentRequiredError,
   PersonalServerReadError,
 } from "./errors";
@@ -38,11 +39,29 @@ import {
   tombstoneDeletedAt,
 } from "../protocol/data-point-deletion";
 import { readJsonValue } from "../utils/response-body";
+import {
+  isPaidReadAdmitted,
+  readMatchingPaymentReceipt,
+  savePaidRead,
+  type PaidReadRecovery,
+  type SavedPaidRead,
+} from "./paid-read";
 import type {
   DirectPaymentResponseMetadata,
   PersonalServerDataAccessPaymentOperation,
   PersonalServerPaymentOperation,
 } from "./types";
+
+export { PaidReadError } from "./errors";
+export type {
+  PaidReadAdmission,
+  PaidReadBasis,
+  PaidReadFailure,
+  PaidReadIdentity,
+  PaidReadRecovery,
+  PaidReadStore,
+  SavedPaidRead,
+} from "./paid-read";
 
 /** Minimal `Response`-like shape so the read loop is testable without a DOM. */
 export interface FetchResponseLike {
@@ -603,7 +622,11 @@ function isReceiptOnlyGrantAcknowledgment(
  * retry reuses the already-signed `X-PAYMENT` header, so transport retries can
  * never double-pay.
  *
- * @param params - Connection details, app signer, optional escrow config and fetch.
+ * With `paidRead`, persists the signed request before dispatch and checks live
+ * admission before every send. {@link PaidReadError} carries the operation
+ * identity and payment outcome if the read fails.
+ *
+ * @param params - Connection details, app signer, and optional escrow, recovery, and fetch.
  * @returns `{ data, payment? }`.
  */
 export async function readPersonalServerData(params: {
@@ -615,6 +638,7 @@ export async function readPersonalServerData(params: {
   escrow?: EscrowPaymentHeaderConfig;
   fetchFn?: PersonalServerFetch;
   transportRetry?: PersonalServerTransportRetryOptions;
+  paidRead?: PaidReadRecovery;
 }): Promise<PersonalServerReadResult> {
   const fetchFn =
     params.fetchFn ?? (globalThis.fetch as unknown as PersonalServerFetch);
@@ -635,6 +659,21 @@ export async function readPersonalServerData(params: {
       grantId: params.grantId,
       signMessage: params.signMessage,
     });
+
+  const recovery = params.paidRead;
+  const dispatch = (attempt: SavedPaidRead, recovery: PaidReadRecovery) =>
+    sendPaidRead({
+      ...params,
+      attempt,
+      recovery,
+      buildRequest,
+      fetchFn,
+      transportRetry,
+    });
+  if (recovery) {
+    const saved = await recovery.store.get(recovery.operationId);
+    if (saved) return dispatch(saved, recovery);
+  }
 
   let res = await fetchWithTransportRetry(
     fetchFn,
@@ -659,6 +698,22 @@ export async function readPersonalServerData(params: {
           amount: required.amount,
         },
       );
+    }
+
+    if (recovery) {
+      if (required.opType !== DATA_ACCESS_OP_TYPE) {
+        throw new PersonalServerReadError(
+          "Recoverable reads require a receipt-bound data-access challenge",
+          402,
+        );
+      }
+      const attempt = await savePaidRead({
+        ...params,
+        recovery,
+        required,
+        escrow: params.escrow,
+      });
+      return dispatch(attempt, recovery);
     }
 
     if (
@@ -752,16 +807,115 @@ export async function readPersonalServerData(params: {
   payment = paymentResponseMetadataFromHeader(
     res.headers.get("X-PAYMENT-RESPONSE"),
   );
+  return { data: await readScopeBody(res, params.scope), payment };
+}
+
+async function sendPaidRead(params: {
+  attempt: SavedPaidRead;
+  recovery: PaidReadRecovery;
+  payerAddress: `0x${string}`;
+  personalServerUrl: string;
+  scope: string;
+  grantId: string;
+  escrow?: EscrowPaymentHeaderConfig;
+  buildRequest: () => Promise<PersonalServerDataReadRequest>;
+  fetchFn: PersonalServerFetch;
+  transportRetry: Required<PersonalServerTransportRetryOptions>;
+}): Promise<PersonalServerReadResult> {
+  const { attempt, recovery, payerAddress, escrow } = params;
+  const { identity } = attempt;
+  if (identity.payerAddress.toLowerCase() !== payerAddress.toLowerCase()) {
+    throw new PersonalServerReadError("The paid read belongs to another payer");
+  }
+
+  let { receipt } = attempt;
+  let receiptSaved = receipt !== undefined;
+  let sent = false;
+  const failure = (message: string, cause?: unknown) => {
+    const delivery = sent ? {} : { dataSent: false as const };
+    return new PaidReadError(
+      message,
+      recovery.operationId,
+      identity,
+      receipt
+        ? {
+            status: receiptSaved ? "receipt-saved" : "receipt-observed",
+            receipt,
+            ...delivery,
+          }
+        : { status: "payment-status-unknown", ...delivery },
+      cause,
+    );
+  };
+
+  if (
+    identity.scope !== params.scope ||
+    identity.grantId.toLowerCase() !== params.grantId.toLowerCase() ||
+    !escrow ||
+    identity.chainId !== escrow.chainId ||
+    identity.escrowContract.toLowerCase() !==
+      escrow.escrowContract.toLowerCase()
+  ) {
+    throw failure("The saved payment no longer matches this read");
+  }
+
+  try {
+    const res = await fetchWithTransportRetry(
+      params.fetchFn,
+      async () => {
+        const request = await params.buildRequest();
+        if (
+          !(await isPaidReadAdmitted(
+            identity,
+            recovery,
+            params.personalServerUrl,
+          ))
+        ) {
+          throw failure(
+            "The Personal Server could not admit the saved payment",
+          );
+        }
+        sent = true;
+        return {
+          ...request,
+          headers: { ...request.headers, "X-PAYMENT": identity.paymentHeader },
+        };
+      },
+      params.transportRetry,
+    );
+    const observed = readMatchingPaymentReceipt(
+      identity,
+      res.headers.get("X-PAYMENT-RESPONSE"),
+    );
+    if (observed && !receipt) {
+      receipt = observed;
+      await recovery.store.saveReceipt(recovery.operationId, observed);
+      receiptSaved = true;
+    }
+    if (!res.ok || !observed) {
+      throw failure("The Personal Server did not complete the paid read");
+    }
+    return { data: await readScopeBody(res, params.scope), payment: receipt };
+  } catch (cause) {
+    if (cause instanceof PaidReadError) throw cause;
+    throw failure("The paid read was interrupted", cause);
+  }
+}
+
+async function readScopeBody(
+  res: FetchResponseLike,
+  scope: string,
+): Promise<unknown> {
   const data: unknown = await res.json();
   // Never return a tombstone as data, even on a 200 that carries the deleted
   // row (deletedAt / tombstone hash pair).
   if (isDataPointTombstone(data)) {
     throw new DataPointDeletedError(
-      `Personal Server scope '${params.scope}' has been deleted`,
-      { scope: params.scope, deletedAt: tombstoneDeletedAt(data) },
+      `Personal Server scope '${scope}' has been deleted`,
+      { scope, deletedAt: tombstoneDeletedAt(data) },
     );
   }
-  return { data, payment };
+  return data;
 }
 
 async function readJsonQuietly(res: FetchResponseLike): Promise<unknown> {

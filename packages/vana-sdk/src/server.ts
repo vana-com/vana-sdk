@@ -116,6 +116,15 @@ export {
   type PersonalServerTransportRetryOptions,
   type FetchResponseLike,
 } from "./direct/personal-server-read";
+export type {
+  PaidReadAdmission,
+  PaidReadBasis,
+  PaidReadFailure,
+  PaidReadIdentity,
+  PaidReadRecovery,
+  PaidReadStore,
+  SavedPaidRead,
+} from "./direct/paid-read";
 // Escrow-backed payment (built on protocol/escrow).
 export {
   authorizeEscrowPayment,
@@ -182,6 +191,7 @@ export {
   AccessNotApprovedError,
   ScopeNotApprovedError,
   PersonalServerReadError,
+  PaidReadError,
   PaymentRequiredError,
   EscrowBalanceTooLowError,
 } from "./direct/errors";
@@ -222,3 +232,13 @@ export type {
 
 // Op-type vocabulary constant.
 export { DirectOpType } from "./direct/types";
+
+export {
+  verifyReplicationAcceptance,
+  verifyReplicationDisposition,
+  type ReplicationAcceptance,
+  type ReplicationDisposition,
+  type ReplicationReceiptTrust,
+  type ReplicationAcceptanceVerification,
+  type ReplicationDispositionVerification,
+} from "./protocol/replication-receipts";

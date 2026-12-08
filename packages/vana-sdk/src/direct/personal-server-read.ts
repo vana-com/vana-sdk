@@ -14,6 +14,7 @@
  * @module direct/personal-server-read
  */
 
+import { sha256, stringToHex } from "viem";
 import { buildWeb3SignedHeader } from "../auth/web3-signed-builder";
 import type { Web3SignedSignFn } from "../auth/web3-signed-builder";
 import {
@@ -44,6 +45,7 @@ import {
   readMatchingPaymentReceipt,
   savePaidRead,
   type PaidReadRecovery,
+  type RecoverablePaymentOperation,
   type SavedPaidRead,
 } from "./paid-read";
 import type {
@@ -222,7 +224,31 @@ function parseAccessRecord(value: unknown): EscrowAccessRecord | undefined {
     return undefined;
   }
 
+  const binding = asRecord(record?.readBinding);
+  const scope = stringField(binding, "scope");
+  const grantVersion = stringField(binding, "grantVersion");
+  const viewDigest = stringField(binding, "viewDigest");
+  if (
+    record?.readBinding !== undefined &&
+    (!scope ||
+      !grantVersion ||
+      !isUint256Decimal(grantVersion, false) ||
+      !viewDigest ||
+      !isBytes32Hex(viewDigest))
+  ) {
+    return undefined;
+  }
+
   return {
+    ...(scope &&
+      grantVersion &&
+      viewDigest && {
+        readBinding: {
+          scope,
+          grantVersion,
+          viewDigest: viewDigest as `0x${string}`,
+        },
+      }),
     dataPointId: dataPointId as `0x${string}`,
     version,
     accessor: accessor as `0x${string}`,
@@ -564,6 +590,12 @@ export async function parsePersonalServerPaymentRequired(
   const challengeOpType = stringField(body, "opType");
 
   const accessRecord = parseAccessRecord(body.accessRecord);
+  if (accessRecord?.readBinding) {
+    throw new PersonalServerReadError(
+      "Finalized-read payment requires a canonical grant offer",
+      402,
+    );
+  }
   const operation = parseLegacyGrantOperation({
     challengeGrantId,
     challengeOpId,
@@ -606,6 +638,45 @@ function isReceiptOnlyGrantAcknowledgment(
     isValidDataAccessRecord(required.accessRecord) &&
     required.accessRecord.accessor.toLowerCase() === payerAddress.toLowerCase()
   );
+}
+
+function isRecoverablePayment(
+  required: PersonalServerPaymentOperation,
+  scope: string,
+  payerAddress: string,
+): required is RecoverablePaymentOperation {
+  if (required.opType === DATA_ACCESS_OP_TYPE) return true;
+  const { accessRecord, paymentNonce } = required;
+  const binding = accessRecord?.readBinding;
+  if (
+    !paymentNonce ||
+    !binding ||
+    binding.scope !== scope ||
+    accessRecord.accessor.toLowerCase() !== payerAddress.toLowerCase()
+  ) {
+    return false;
+  }
+
+  // Verify the opening before signing. Personal Server and Gateway verify
+  // the separate server signature that authenticates this record ID.
+  const recordId = accessRecord.recordId.toLowerCase();
+  const salt = recordId.slice(2, 34);
+  const digest = sha256(
+    stringToHex(
+      JSON.stringify([
+        "ps-finalized-paid-read-v1",
+        salt,
+        binding.scope,
+        required.opId.toLowerCase(),
+        binding.grantVersion,
+        required.asset.toLowerCase(),
+        required.amount,
+        paymentNonce,
+        binding.viewDigest,
+      ]),
+    ),
+  );
+  return recordId === `0x${salt}${digest.slice(2, 34)}`;
 }
 
 /**
@@ -701,9 +772,9 @@ export async function readPersonalServerData(params: {
     }
 
     if (recovery) {
-      if (required.opType !== DATA_ACCESS_OP_TYPE) {
+      if (!isRecoverablePayment(required, params.scope, params.payerAddress)) {
         throw new PersonalServerReadError(
-          "Recoverable reads require a receipt-bound data-access challenge",
+          "Recoverable reads require a challenge bound to the requested read",
           402,
         );
       }

@@ -437,6 +437,12 @@ export interface EscrowAccessRecord {
   accessor: `0x${string}`;
   recordId: `0x${string}`;
   signature: `0x${string}`;
+  /** Logical scope and exact view committed to by a finalized-read record ID. */
+  readBinding?: {
+    scope: string;
+    grantVersion: string;
+    viewDigest: `0x${string}`;
+  };
 }
 
 /**

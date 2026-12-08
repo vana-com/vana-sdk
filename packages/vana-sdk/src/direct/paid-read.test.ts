@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { keccak256, stringToHex, zeroAddress } from "viem";
+import { keccak256, sha256, stringToHex, zeroAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { createDirectDataController } from "./controller";
 import { PaidReadError } from "./errors";
@@ -55,8 +55,43 @@ const receipt = {
 const json = (value: unknown, status = 200, headers?: HeadersInit) =>
   new Response(JSON.stringify(value), { status, headers });
 
-function fakeServer() {
-  const ledger = new Map<string, { header: string; receipt: typeof receipt }>();
+function fakeServer(
+  opType: "data_access" | "grant" = "data_access",
+  boundScope = scope,
+) {
+  const operation = { opType, opId: opType === "grant" ? grantId : recordId };
+  const offered = { ...message, ...operation };
+  const paid = { ...receipt, ...operation };
+  const readBinding = {
+    scope: boundScope,
+    grantVersion: "1",
+    viewDigest: hash("read"),
+  };
+  const salt = recordId.slice(2, 34);
+  const digest = sha256(
+    stringToHex(
+      JSON.stringify([
+        "ps-finalized-paid-read-v1",
+        salt,
+        boundScope,
+        grantId,
+        readBinding.grantVersion,
+        offered.asset,
+        offered.amount,
+        offered.paymentNonce,
+        readBinding.viewDigest,
+      ]),
+    ),
+  );
+  const record =
+    opType === "grant"
+      ? {
+          ...accessRecord,
+          recordId: `0x${salt}${digest.slice(2, 34)}`,
+          readBinding,
+        }
+      : accessRecord;
+  const ledger = new Map<string, { header: string; receipt: typeof paid }>();
   const data = [{ id: "saved note" }];
   let loseReply = true;
   let responseStatus = 200;
@@ -72,8 +107,8 @@ function fakeServer() {
             network: "vana:14800",
             asset: message.asset,
             amount: message.amount,
-            message,
-            accessRecord,
+            message: offered,
+            accessRecord: record,
           },
         ],
       },
@@ -88,11 +123,11 @@ function fakeServer() {
       const payment = JSON.parse(Buffer.from(header, "base64").toString());
       const id = payment.payload.accessRecord.recordId.toLowerCase();
       const existing = ledger.get(id);
-      // Exact standalone replay returns the original ledger receipt before fee
+      // Exact replay returns the original ledger receipt before fee
       // or nonce checks. A different nonce or signature for the same ID conflicts.
       if (existing && existing.header !== header)
         return json({ success: false }, 409);
-      if (!existing) ledger.set(id, { header, receipt });
+      if (!existing) ledger.set(id, { header, receipt: paid });
       if (loseReply) {
         loseReply = false;
         throw new TypeError("reply lost after debit");
@@ -112,6 +147,7 @@ function fakeServer() {
   );
   return {
     ledger,
+    recordId: record.recordId,
     challenge,
     send,
     readBody,
@@ -277,39 +313,76 @@ async function resumeInNewProcess(server: ReturnType<typeof fakeServer>) {
 }
 
 describe("durable paid reads through the Personal Server", () => {
-  it("persists before sending and resumes an exact signed payment with one debit", async () => {
+  it.each(["data_access", "grant"] as const)(
+    "persists and resumes an exact %s payment with one debit",
+    async (opType) => {
+      const open = await diskStore();
+      const store = open();
+      const server = fakeServer(opType);
+      const opId = opType === "grant" ? grantId : recordId;
+      const checkSend = server.send.getMockImplementation()!;
+      server.send.mockImplementation(async (url, request) => {
+        if (request.headers["X-PAYMENT"]) {
+          if (opType === "grant") {
+            const { payload } = JSON.parse(atob(request.headers["X-PAYMENT"]));
+            expect(payload.accessRecord.readBinding).toEqual({
+              scope,
+              grantVersion: "1",
+              viewDigest: hash("read"),
+            });
+          }
+          expect((await store.get("read-1"))?.identity).toMatchObject({
+            payerAddress: payer.address,
+            basis,
+            accessRecordId: server.recordId,
+            paymentHeader: request.headers["X-PAYMENT"],
+          });
+        }
+        return checkSend(url, request);
+      });
+      const first = setup(server, store);
+      await expect(first.read()).rejects.toMatchObject({
+        outcome: { status: "payment-status-unknown" },
+        identity: { accessRecordId: server.recordId },
+      });
+      await expect(resumeInNewProcess(server)).resolves.toMatchObject({
+        data: server.data,
+        payment: { opType, opId, paidAt: receipt.paidAt },
+      });
+      expect(server.ledger.size).toBe(1);
+      expect(server.challenge).toHaveBeenCalledTimes(1);
+      expect(server.send).toHaveBeenCalledTimes(3);
+      expect((await open().get("read-1"))?.receipt).toMatchObject({
+        opId,
+        paidAt: receipt.paidAt,
+      });
+    },
+    10_000,
+  );
+
+  it("refuses a grant challenge that binds a different scope before signing", async () => {
     const open = await diskStore();
     const store = open();
-    const server = fakeServer();
-    const checkSend = server.send.getMockImplementation()!;
-    server.send.mockImplementation(async (url, request) => {
-      if (request.headers["X-PAYMENT"]) {
-        expect((await store.get("read-1"))?.identity).toMatchObject({
-          payerAddress: payer.address,
-          basis,
-          accessRecordId: recordId,
-          paymentHeader: request.headers["X-PAYMENT"],
-        });
-      }
-      return checkSend(url, request);
-    });
+    const server = fakeServer("grant", "records.other");
     const first = setup(server, store);
-    await expect(first.read()).rejects.toMatchObject({
-      outcome: { status: "payment-status-unknown" },
-      identity: { accessRecordId: recordId },
-    });
-    await expect(resumeInNewProcess(server)).resolves.toMatchObject({
-      data: server.data,
-      payment: { opId: recordId, paidAt: receipt.paidAt },
-    });
-    expect(server.ledger.size).toBe(1);
-    expect(server.challenge).toHaveBeenCalledTimes(1);
-    expect(server.send).toHaveBeenCalledTimes(3);
-    expect((await open().get("read-1"))?.receipt).toMatchObject({
-      opId: recordId,
-      paidAt: receipt.paidAt,
-    });
-  }, 10_000);
+    await expect(first.read()).rejects.toMatchObject({ status: 402 });
+    expect(first.signTypedData).not.toHaveBeenCalled();
+    expect(await store.get("read-1")).toBeNull();
+    expect(server.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a grant challenge whose receipt does not commit to the payment", async () => {
+    const open = await diskStore();
+    const store = open();
+    const server = fakeServer("grant");
+    const offer = await server.challenge().json();
+    offer.accepts[0].accessRecord.recordId = recordId;
+    server.challenge.mockReturnValueOnce(json(offer, 402));
+    const first = setup(server, store);
+    await expect(first.read()).rejects.toMatchObject({ status: 402 });
+    expect(first.signTypedData).not.toHaveBeenCalled();
+    expect(await store.get("read-1")).toBeNull();
+  });
 
   it.each([
     { ownerAddress: "0x0000000000000000000000000000000000007856" } as const,

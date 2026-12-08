@@ -8,7 +8,16 @@ import {
 import type {
   DirectPaymentResponseMetadata,
   PersonalServerDataAccessPaymentOperation,
+  PersonalServerGrantPaymentOperation,
 } from "./types";
+
+export type RecoverablePaymentOperation =
+  | PersonalServerDataAccessPaymentOperation
+  | (PersonalServerGrantPaymentOperation &
+      Pick<
+        PersonalServerDataAccessPaymentOperation,
+        "accessRecord" | "paymentNonce"
+      >);
 
 /** Exact read basis from the live Personal Server admission authority. */
 export interface PaidReadBasis {
@@ -29,6 +38,7 @@ export interface PaidReadIdentity {
   readonly grantId: string;
   readonly basis: PaidReadBasis;
   readonly accessRecordId: Hex;
+  readonly opType: RecoverablePaymentOperation["opType"];
   readonly chainId: number;
   readonly escrowContract: Address;
   readonly amount: string;
@@ -69,7 +79,7 @@ export type PaidReadAdmission =
       payerAddress: Address;
       scope: string;
       grantId: string;
-      challenge: PersonalServerDataAccessPaymentOperation;
+      challenge: RecoverablePaymentOperation;
     }
   | {
       stage: "dispatch";
@@ -109,7 +119,7 @@ export async function savePaidRead(params: {
   personalServerUrl: string;
   payerAddress: Address;
   scope: string;
-  required: PersonalServerDataAccessPaymentOperation;
+  required: RecoverablePaymentOperation;
   escrow: EscrowPaymentHeaderConfig;
 }): Promise<SavedPaidRead> {
   const { recovery, payerAddress, scope, required, escrow } = params;
@@ -144,6 +154,7 @@ export async function savePaidRead(params: {
     grantId,
     basis,
     accessRecordId: required.accessRecord.recordId,
+    opType: required.opType,
     chainId: escrow.chainId,
     escrowContract: escrow.escrowContract,
     amount: required.amount,
@@ -202,9 +213,12 @@ export function readMatchingPaymentReceipt(
     header,
     identity.payerAddress,
   );
+  const opId =
+    identity.opType === "grant" ? identity.grantId : identity.accessRecordId;
   if (
-    receipt?.opType === "data_access" &&
-    receipt.opId.toLowerCase() === identity.accessRecordId.toLowerCase() &&
+    receipt &&
+    receipt.opType === identity.opType &&
+    receipt.opId.toLowerCase() === opId.toLowerCase() &&
     receipt.asset.toLowerCase() === identity.asset.toLowerCase() &&
     receipt.amount === identity.amount &&
     receipt.paymentNonce === identity.paymentNonce

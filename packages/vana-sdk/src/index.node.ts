@@ -233,6 +233,11 @@ export {
   type TeeNode,
 } from "./protocol/jobs";
 export {
+  downloadJobResult,
+  VANA_STORAGE_ORIGINS,
+  type DownloadJobResultParams,
+} from "./protocol/job-result-download";
+export {
   createJobsClient,
   type JobsBuilderAccount,
   type JobsClientOptions,

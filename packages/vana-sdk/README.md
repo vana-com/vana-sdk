@@ -149,6 +149,77 @@ of total payload size; a local 50 MiB probe measured about 5 MiB of peak
 `arrayBuffers` growth, versus the payload-sized plaintext, ciphertext, and
 ECIES intermediates required by the previous buffered format.
 
+### Download a job result with a signed read
+
+vana-storage is moving to authenticated reads. Once a chain enforces them, a
+plain `fetch(job.result.url)` gets `401`: a result may be read only with a
+Web3Signed header from its owner, the builder it was sealed for (the grantee),
+or a server registered to the owner. A signer who may not read it gets the same
+`404` as a missing result. Signed reads already work against storage today,
+which ignores the header until it enforces.
+
+`downloadJobResult` (Node and browser entries) signs the read for the storage
+origin in the handle, sends it only there, and checks the bytes against the
+handle's `size` and sha256 `hash` before you decrypt them with `openJobResult`:
+
+```typescript
+import {
+  downloadJobResult,
+  openJobResult,
+  NodeECIESProvider,
+} from "@opendatalabs/vana-sdk/node";
+import { privateKeyToAccount } from "viem/accounts";
+
+const builder = privateKeyToAccount(builderPrivateKey);
+
+// job: a completed JobStatus from the Gateway (GET /v1/jobs/{jobId})
+const sealed = await downloadJobResult({
+  result: job.result!,
+  chainId: 1480,
+  signMessage: (message) => builder.signMessage({ message }),
+  ttlSeconds: 60, // a local key signs at once; keep the default 300 for wallets
+});
+const result = await openJobResult(
+  sealed,
+  builderPrivateKey,
+  new NodeECIESProvider(),
+  { jobId: job.jobId, scope: job.scope },
+);
+```
+
+The handle's URL comes from the Gateway, so the helper refuses it before
+signing unless its origin is accepted: by default any of
+`VANA_STORAGE_ORIGINS` (`https://storage.vana.org`,
+`https://storage-dev.vana.org`, and the legacy `https://storage.vana.com`);
+with `storageUrl` set, exactly that origin and nothing else. The header's `aud`
+is that origin. It also refuses a URL that is not `https:`, carries
+credentials, a query or fragment, or percent-encoded characters, or whose path
+is not `/v1/job-results/{chainId}/{owner}/{jobId}` (or the older
+`/v1/job-results/{chainId}/{jobId}`) for the given chain, and it does not follow
+redirects.
+
+The header can be replayed for that one path until it expires. `ttlSeconds`
+(30 to 900, default 300) has to cover the signing itself, such as a wallet
+prompt, because `iat` is fixed before `signMessage` is called.
+
+Failures are typed. Most extend an older class, so existing `instanceof`
+checks still match; tell them apart with `instanceof` or `error.name`:
+
+| Error                        | When                                                                                                                                               | Extends                  |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| `JobResultUnauthorizedError` | 401: missing, invalid or expired header (a storage message about expiry or a future `iat` means clock skew or a slow signer)                       | `JobRejectedError`       |
+| `JobResultNotFoundError`     | 404: missing, or the signer may not read it (`errorCode` is `null`; a Gateway 404 is a plain `JobNotFoundError` with `errorCode: "JOB_NOT_FOUND"`) | `JobNotFoundError`       |
+| `JobResultExpiredError`      | 404 after the handle's `expiresAt`, judged by the local clock                                                                                      | `JobResultNotFoundError` |
+| `JobResultIntegrityError`    | size (or Content-Length) or sha256 differs from the handle                                                                                         |                          |
+| `SignatureError`             | `signMessage` failed, e.g. the user rejected it (`cause` is the original)                                                                          |                          |
+| `JobRejectedError`           | refused URL, `storageUrl` or `ttlSeconds`; a redirect; any other status than 200                                                                   |                          |
+| `JobTransportError`          | no response, or the body could not be read                                                                                                         |                          |
+
+`createJobsClient(...).openResult` and `readRaw` use the same helper with the
+builder key and a 60 s lifetime. They accept the Vana storage origins by
+default; pass `storageUrl` to `createJobsClient` to accept a different single
+origin instead. `VanaStorage.download` already signs blob reads.
+
 ### Upload a file via the storage manager
 
 ```typescript

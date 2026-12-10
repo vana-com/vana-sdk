@@ -308,6 +308,40 @@ describe("VanaStorage", () => {
       expect(Array.from(buf)).toEqual([10, 20, 30]);
     });
 
+    it("signs the read as storage verifies it: aud, GET, chain-scoped path, empty body", async () => {
+      // vana-storage READ_AUTH_MODE=enforce refuses unsigned blob reads; the
+      // signer may be the owner or a server registered to the owner.
+      const ownerLower = OWNER_ADDRESS.toLowerCase();
+      storage = new VanaStorage({
+        endpoint: ENDPOINT,
+        network: "moksha",
+        ownerAddress: OWNER_ADDRESS,
+        signer: makeSigner(),
+        fetchImpl: mockFetch as unknown as typeof fetch,
+      });
+      mockFetch.mockResolvedValue(new Response(new Uint8Array([1])));
+      const path = `/v1/chains/14800/blobs/${ownerLower}/scope/at`;
+
+      await storage.download(`${ENDPOINT}${path}`);
+
+      const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+      const header = (init.headers as Record<string, string>)["authorization"];
+      const parsed = parseWeb3SignedHeader(header);
+      expect(parsed.payload).toMatchObject({
+        aud: ENDPOINT,
+        method: "GET",
+        uri: path,
+        bodyHash:
+          "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      });
+      expect(
+        await recoverMessageAddress({
+          message: parsed.payloadBase64,
+          signature: parsed.signature,
+        }),
+      ).toBe(makeSigner().address);
+    });
+
     it("downloads from the configured owner namespace when signer differs", async () => {
       const ownerLower = OWNER_ADDRESS.toLowerCase();
       storage = new VanaStorage({

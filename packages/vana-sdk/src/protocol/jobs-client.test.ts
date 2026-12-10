@@ -10,7 +10,7 @@ import {
 } from "viem";
 import { GENERIC_PAYMENT_TYPES } from "./escrow";
 import { privateKeyToAccount } from "viem/accounts";
-import { parseWeb3SignedHeader } from "../auth/web3-signed";
+import { parseWeb3SignedHeader, verifyWeb3Signed } from "../auth/web3-signed";
 import { computeBodyHash } from "../auth/web3-signed-builder";
 import {
   canonicalJobRequestBytes,
@@ -26,6 +26,8 @@ import {
   JobNotFoundError,
   JobRejectedError,
   JobResultIntegrityError,
+  JobResultNotFoundError,
+  JobResultUnauthorizedError,
   JobRequestTooLargeError,
   JobTimeoutError,
   JobTransportError,
@@ -118,7 +120,13 @@ function makeClient(fetchFn: typeof fetch) {
     fetch: fetchFn,
     ecies,
     now: () => NOW,
+    storageUrl: STORAGE_URL,
   });
+}
+
+/** The owner-scoped read URL the Gateway hands out for a job result. */
+function resultUrl(jobId: string): string {
+  return `${STORAGE_URL}/v1/job-results/${CHAIN_ID}/${OWNER.toLowerCase()}/${jobId}`;
 }
 
 async function submissionFrom(init?: RequestInit): Promise<{
@@ -169,7 +177,7 @@ function makeHandle(
   const objectKey = `jobresults/${CHAIN_ID}/${jobId}`;
   return {
     objectKey,
-    url: `${STORAGE_URL}/${objectKey}`,
+    url: resultUrl(jobId),
     size: sealed.size,
     hash: sealed.hash,
     expiresAt: new Date(NOW.getTime() + 60_000).toISOString(),
@@ -285,7 +293,7 @@ describe("createJobsClient", () => {
     ).toThrow(JobRejectedError);
   });
 
-  it("fetches raw sealed bytes without authorization in one readRaw call", async () => {
+  it("fetches raw sealed bytes with a builder-signed storage read in one readRaw call", async () => {
     const objects = new Map<string, Uint8Array>();
     const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
       const url = String(input);
@@ -314,10 +322,19 @@ describe("createJobsClient", () => {
       contentType: "application/json",
     });
     const objectGet = fetchFn.mock.calls[2];
-    expect(objectGet?.[0]).toBe(
-      `${STORAGE_URL}/jobresults/${CHAIN_ID}/${result.jobId}`,
-    );
-    expect(objectGet?.[1]).toEqual({ method: "GET" });
+    expect(objectGet?.[0]).toBe(resultUrl(result.jobId));
+    expect(objectGet?.[1]).toMatchObject({ method: "GET", redirect: "error" });
+    // Verified exactly as vana-storage verifies a read.
+    const verified = await verifyWeb3Signed({
+      headerValue:
+        new Headers(objectGet?.[1]?.headers).get("Authorization") ?? undefined,
+      expectedOrigin: STORAGE_URL,
+      expectedMethod: "GET",
+      expectedPath: new URL(resultUrl(result.jobId)).pathname,
+      bodyBytes: new Uint8Array(),
+      now: Math.floor(NOW.getTime() / 1000),
+    });
+    expect(verified.signer).toBe(builder.address);
   });
 
   it.each([
@@ -786,7 +803,7 @@ describe("createJobsClient", () => {
     const client = makeClient(fetchFn);
     const handle: ResultHandle = {
       objectKey: `jobresults/${CHAIN_ID}/job-1`,
-      url: `${STORAGE_URL}/jobresults/${CHAIN_ID}/job-1`,
+      url: resultUrl("job-1"),
       size: 1,
       hash: bytesToHex(new Uint8Array(32)),
       expiresAt: NOW.toISOString(),
@@ -1207,6 +1224,137 @@ describe("job fee guards", () => {
 
     await expect(makeClient(fetchFn).quoteJob()).rejects.toMatchObject({
       code: "JOB_REJECTED",
+    });
+  });
+});
+
+describe("openResult storage reads", () => {
+  const JOB_ID = "018f47d2-a321-7e10-b528-24e5ef8a624b";
+
+  async function sealedFor(jobId: string) {
+    return sealJobResult(
+      {
+        v: JOB_PROTOCOL_VERSION,
+        jobId,
+        scope: SCOPE,
+        version: "17",
+        contentType: "application/json",
+        body: new TextEncoder().encode("{}"),
+      },
+      builder.publicKey,
+      ecies,
+    );
+  }
+
+  function defaultClient(fetchFn: typeof fetch) {
+    // No storageUrl: the Vana-operated storage origins are accepted.
+    return createJobsClient({
+      gatewayUrl: GATEWAY_URL,
+      chainId: CHAIN_ID,
+      builderPrivateKey: BUILDER_PRIVATE_KEY,
+      fetch: fetchFn,
+      ecies,
+      now: () => NOW,
+    });
+  }
+
+  function handleOn(
+    origin: string,
+    sealed: { bytes: Uint8Array; hash: `0x${string}`; size: number },
+  ): ResultHandle {
+    return makeHandle(JOB_ID, sealed, {
+      url: `${origin}/v1/job-results/${CHAIN_ID}/${OWNER.toLowerCase()}/${JOB_ID}`,
+    });
+  }
+
+  it.each([
+    ["https://storage.vana.org"],
+    ["https://storage-dev.vana.org"],
+    ["https://storage.vana.com"],
+  ])(
+    "reads from %s without storageUrl, signed by the builder for 60 s",
+    async (origin) => {
+      const sealed = await sealedFor(JOB_ID);
+      const fetchFn = vi.fn<typeof fetch>(async () =>
+        bytesResponse(sealed.bytes),
+      );
+      const handle = handleOn(origin, sealed);
+
+      const result = await defaultClient(fetchFn).openResult(handle, {
+        expect: { jobId: JOB_ID },
+      });
+
+      expect(result.jobId).toBe(JOB_ID);
+      const [url, init] = fetchFn.mock.calls[0]!;
+      expect(url).toBe(handle.url);
+      const verified = await verifyWeb3Signed({
+        headerValue:
+          new Headers(init?.headers).get("Authorization") ?? undefined,
+        expectedOrigin: origin,
+        expectedMethod: "GET",
+        expectedPath: new URL(handle.url).pathname,
+        now: Math.floor(NOW.getTime() / 1000),
+      });
+      expect(verified.signer).toBe(builder.address);
+      expect(verified.payload.exp - verified.payload.iat).toBe(60);
+    },
+  );
+
+  it("refuses a foreign-origin handle without storageUrl before signing", async () => {
+    const sealed = await sealedFor(JOB_ID);
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      bytesResponse(sealed.bytes),
+    );
+
+    const error = await defaultClient(fetchFn)
+      .openResult(handleOn("https://evil.test", sealed), {
+        expect: { jobId: JOB_ID },
+      })
+      .catch((reason: unknown) => reason);
+
+    expect(error).toBeInstanceOf(JobRejectedError);
+    expect((error as Error).message).toContain("storageUrl");
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("surfaces a storage 401 as JobResultUnauthorizedError", async () => {
+    const sealed = await sealedFor(JOB_ID);
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      jsonResponse(401, { error: "AUTH_INVALID", message: "Token expired" }),
+    );
+
+    const error = await makeClient(fetchFn)
+      .openResult(handleOn(STORAGE_URL, sealed), { expect: { jobId: JOB_ID } })
+      .catch((reason: unknown) => reason);
+
+    expect(error).toBeInstanceOf(JobResultUnauthorizedError);
+    expect(error).toBeInstanceOf(JobRejectedError);
+    expect(error).toMatchObject({
+      status: 401,
+      details: { storageMessage: "Token expired" },
+    });
+  });
+
+  it("surfaces a storage 404 as JobResultNotFoundError without a Gateway errorCode", async () => {
+    const sealed = await sealedFor(JOB_ID);
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      jsonResponse(404, {
+        error: "NOT_FOUND",
+        message: "Job result not found",
+      }),
+    );
+
+    const error = await makeClient(fetchFn)
+      .openResult(handleOn(STORAGE_URL, sealed), { expect: { jobId: JOB_ID } })
+      .catch((reason: unknown) => reason);
+
+    expect(error).toBeInstanceOf(JobResultNotFoundError);
+    expect(error).toBeInstanceOf(JobNotFoundError);
+    expect(error).toMatchObject({
+      status: 404,
+      code: "JOB_NOT_FOUND",
+      errorCode: null,
+      details: { storageCode: "NOT_FOUND" },
     });
   });
 });

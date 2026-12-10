@@ -147,7 +147,13 @@ export interface JobSubmission {
 export interface ResultHandle {
   /** Object key in vana-storage, `jobresults/{chainId}/{jobId}`. */
   objectKey: string;
-  /** Absolute URL the builder GETs. The Gateway builds it from its storage origin. */
+  /**
+   * Absolute URL the builder GETs:
+   * `{storage}/v1/job-results/{chainId}/{owner}/{jobId}`. The Gateway builds
+   * it from its storage origin. vana-storage is moving to authenticated reads,
+   * so fetch it with `downloadJobResult` (or the jobs client's `openResult`),
+   * which signs the read and checks the origin, rather than a bare `fetch`.
+   */
   url: string;
   /** Byte length of the sealed object. */
   size: number;

@@ -4,15 +4,14 @@
  * @remarks
  * This Node-only client fetches an owner's sealed enclave identity, signs and
  * seals raw-read work, submits it to the Gateway, polls builder-visible state,
+ * downloads the sealed result from vana-storage with a builder-signed read,
  * and decrypts the bound result with the builder private key.
  *
  * @category Protocol
  */
 
 import { randomUUID } from "node:crypto";
-import { sha256 } from "@noble/hashes/sha2";
 import {
-  bytesToHex,
   isAddress,
   isAddressEqual,
   isHex,
@@ -40,7 +39,6 @@ import {
   JobIdTakenError,
   JobNotFoundError,
   JobRejectedError,
-  JobResultIntegrityError,
   JobRequestTooLargeError,
   JobTimeoutError,
   JobTransportError,
@@ -52,6 +50,7 @@ import { PaymentRequiredError } from "../direct/errors";
 import { CONTRACTS } from "../config/contracts.config";
 import { GENERIC_PAYMENT_TYPES, genericPaymentDomain } from "./escrow";
 import { userPsId, type IdentityResponse } from "./identity";
+import { downloadJobResult } from "./job-result-download";
 import {
   CLAIM_POLL_FLOOR_MS,
   DEFAULT_JOB_DEADLINE_SECONDS,
@@ -104,6 +103,8 @@ const POSITIVE_UINT256_DECIMAL = /^[1-9]\d*$/;
 const MILLISECONDS_PER_SECOND = 1_000;
 const DEFAULT_JOB_TIMEOUT_MS = 120_000;
 const DEFAULT_JOB_POLL_MS = CLAIM_POLL_FLOOR_MS;
+/** Lifetime of the builder's signed result read (local key, no prompt). */
+const BUILDER_READ_TTL_SECONDS = 60;
 const TERMINAL_JOB_STATES: ReadonlySet<JobState> = new Set([
   "completed",
   "failed",
@@ -132,8 +133,15 @@ export interface JobsClientOptions {
   fetch?: typeof fetch;
   /** ECIES implementation; defaults to the Node provider. */
   ecies?: ECIESProvider;
-  /** Clock used when constructing a job deadline. */
+  /** Clock used when constructing a job deadline and signing result reads. */
   now?: () => Date;
+  /**
+   * The only vana-storage origin `openResult` accepts in a result handle,
+   * e.g. a self-hosted storage. Omit it to accept any Vana-operated storage
+   * origin (`VANA_STORAGE_ORIGINS`). A result URL on another origin is refused
+   * before the read is signed.
+   */
+  storageUrl?: string;
   /**
    * `DataPortabilityEscrow` address for the payment signature's EIP-712 domain.
    * Defaults to the deployment this SDK ships for `chainId`; override only when
@@ -261,8 +269,17 @@ export interface JobsClient {
    * @param options - Expected plaintext job, scope, and version bindings.
    * @returns The validated plaintext job result.
    * @remarks Decryption requires `builderPrivateKey`; `builderAccount` alone
-   *   only supports submission, status reads, and waiting.
-   * @throws {JobRejectedError} When a raw private key is unavailable.
+   *   only supports submission, status reads, and waiting. The read is signed
+   *   by the builder (the result's grantee) through {@link downloadJobResult},
+   *   with a 60 s lifetime; a handle URL on an origin that is not accepted
+   *   (see `storageUrl`) or on another chain is refused before anything is
+   *   signed.
+   * @throws {JobRejectedError} When a raw private key is unavailable, the
+   *   handle URL is refused, or storage rejects the read.
+   * @throws {JobResultUnauthorizedError} When storage refuses the read credentials (401).
+   * @throws {JobResultNotFoundError} When storage answers 404 (missing, or the
+   *   builder is not the result's grantee); {@link JobResultExpiredError} when
+   *   the handle's `expiresAt` has also passed.
    * @throws {JobTransportError} When fetching the result object fails.
    * @throws {JobResultIntegrityError} When the fetched bytes mismatch the handle.
    * @throws {JobEnvelopeError} When decrypted protocol fields or bindings differ.
@@ -1096,44 +1113,19 @@ export function createJobsClient(options: JobsClientOptions): JobsClient {
           "openResult requires createJobsClient({ builderPrivateKey })",
         );
       }
-      const response = await request(
-        handle.url,
-        { method: GET_METHOD },
-        "Job result fetch",
-      );
-      if (!response.ok) {
-        throw await rejectedResponse(response, "Job result fetch rejected");
-      }
-      let bytes: Uint8Array;
-      try {
-        bytes = new Uint8Array(await response.arrayBuffer());
-      } catch (error) {
-        throw new JobTransportError(
-          `Job result fetch failed: ${error instanceof Error ? error.message : String(error)}`,
-          error,
-        );
-      }
-      const actualHash = bytesToHex(sha256(bytes));
-      if (actualHash.toLowerCase() !== handle.hash.toLowerCase()) {
-        throw new JobResultIntegrityError(
-          "Fetched job result hash does not match its handle",
-          {
-            objectKey: handle.objectKey,
-            expectedHash: handle.hash,
-            actualHash,
-          },
-        );
-      }
-      if (bytes.length !== handle.size) {
-        throw new JobResultIntegrityError(
-          "Fetched job result size does not match its handle",
-          {
-            objectKey: handle.objectKey,
-            expectedSize: handle.size,
-            actualSize: bytes.length,
-          },
-        );
-      }
+      const bytes = await downloadJobResult({
+        result: handle,
+        chainId: options.chainId,
+        signMessage: builder.signMessage,
+        fetch: fetchFn,
+        now,
+        // The builder signer is a local key: the signature is immediate, so
+        // keep the replay window short.
+        ttlSeconds: BUILDER_READ_TTL_SECONDS,
+        ...(options.storageUrl === undefined
+          ? {}
+          : { storageUrl: options.storageUrl }),
+      });
       return openJobResult(bytes, privateKey, ecies, openOptions.expect);
     },
 

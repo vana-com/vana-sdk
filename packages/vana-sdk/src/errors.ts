@@ -867,11 +867,17 @@ export class JobIdTakenError extends JobsClientError {
  *
  * @param message - Gateway not-found description.
  * @param details - Additional structured Gateway context.
+ * @param errorCode - Gateway protocol code; `null` when the 404 did not come
+ *   from the Gateway (see {@link JobResultNotFoundError}).
  * @category Error Handling
  */
 export class JobNotFoundError extends JobsClientError {
-  constructor(message: string, details?: Record<string, unknown>) {
-    super(message, "JOB_NOT_FOUND", 404, "JOB_NOT_FOUND", details);
+  constructor(
+    message: string,
+    details?: Record<string, unknown>,
+    errorCode: JobGatewayErrorCode | null = "JOB_NOT_FOUND",
+  ) {
+    super(message, "JOB_NOT_FOUND", 404, errorCode, details);
   }
 }
 
@@ -961,6 +967,68 @@ export class JobTransportError extends JobsClientError {
   ) {
     super(message, "JOB_TRANSPORT_ERROR", undefined, null, details);
     this.cause = cause;
+  }
+}
+
+/**
+ * Thrown when vana-storage answers a job result read with 404.
+ *
+ * @remarks
+ * Storage gives the same 404 for a result that does not exist and for a
+ * signer who may not read it (only the result's owner, the grantee it was
+ * sealed for, and the owner's registered servers may). Extends
+ * {@link JobNotFoundError}, which `openResult` threw for a storage 404 before
+ * reads were signed, and keeps its `code` (`JOB_NOT_FOUND`) and `status`.
+ * `errorCode` is `null`, because no Gateway protocol code applies; storage's
+ * own code is `details.storageCode`. Tell it apart from a Gateway
+ * `JobNotFoundError` with `instanceof` or `name`.
+ *
+ * @param message - Not-found description.
+ * @param details - Object key, HTTP status and storage error fields.
+ * @category Error Handling
+ */
+export class JobResultNotFoundError extends JobNotFoundError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super(message, details, null);
+  }
+}
+
+/**
+ * Thrown when vana-storage answers a job result read with 404 and the
+ * handle's `expiresAt` has passed: the storage lifecycle has most likely
+ * removed it.
+ *
+ * @remarks
+ * "Expired" is decided by the local clock against the handle's `expiresAt`,
+ * not by storage, so after `expiresAt` a signer who may not read the result
+ * is also reported as expired.
+ *
+ * @param message - Expiry description.
+ * @param details - Object key, `expiresAt`, HTTP status and storage error fields.
+ * @category Error Handling
+ */
+export class JobResultExpiredError extends JobResultNotFoundError {}
+
+/**
+ * Thrown when vana-storage refuses the credentials of a job result read
+ * (401): the Web3Signed header is missing, malformed, expired, or signed for
+ * another origin, method or path.
+ *
+ * @remarks
+ * Extends {@link JobRejectedError}, which `openResult` threw for a 401 before
+ * reads were signed, and keeps its `code` (`JOB_REJECTED`); `status` is 401
+ * and `errorCode` is `null`. A `details.storageMessage` about an expired
+ * token or one "issued in the future" means the header's time window missed
+ * storage's clock: a client clock off by more than a minute, or a signer
+ * (wallet prompt) slower than the header lifetime (`ttlSeconds`).
+ *
+ * @param message - Storage refusal description.
+ * @param details - Object key, HTTP status and storage error fields.
+ * @category Error Handling
+ */
+export class JobResultUnauthorizedError extends JobRejectedError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super(message, 401, null, details);
   }
 }
 

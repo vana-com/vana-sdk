@@ -372,6 +372,7 @@ function isCanonicalIsoTimestamp(value: string): boolean {
  */
 export function paymentResponseMetadataFromHeader(
   header: string | null | undefined,
+  expectedPayer?: `0x${string}`,
 ): DirectPaymentResponseMetadata | undefined {
   if (!header) return undefined;
   try {
@@ -393,6 +394,8 @@ export function paymentResponseMetadataFromHeader(
       !BYTES32_RE.test(opId) ||
       !payerAddress ||
       !ADDRESS_RE.test(payerAddress) ||
+      (expectedPayer !== undefined &&
+        payerAddress.toLowerCase() !== expectedPayer.toLowerCase()) ||
       !asset ||
       !ADDRESS_RE.test(asset) ||
       !amount ||

@@ -447,6 +447,21 @@ the amount, asset, and fee breakdown. If `escrow` is not configured (or the read
 still requires payment afterward), it throws `PaymentRequiredError` carrying the
 amount and asset owed.
 
+### Recovering interrupted paid reads
+
+For a Personal Server that supports live paid-read admission, give
+`createDirectDataController` a `paidRead: { store, admit }` configuration.
+`store` implements `PaidReadStore` over durable storage shared by the payer's
+devices. `admit` uses the Personal Server's current admission decision for
+the exact challenge or saved request. The controller uses the access request
+ID and scope to find the original payment when the same read is retried.
+
+On a failed read, `PaidReadError` carries the operation ID, its access record
+ID, and any matching payment receipt from the Personal Server. An outcome of
+`payment-status-unknown` with `dataSent: false` means the SDK held the payment
+and sent no paid request on that call. A saved payment receipt reports what
+the Personal Server returned. Use the Gateway for accounting proof.
+
 ### Asking for one more source without losing the others
 
 The gateway keeps one grant per owner and app. A new approval replaces that

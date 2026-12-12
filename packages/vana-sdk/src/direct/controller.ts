@@ -65,6 +65,7 @@ import {
   type SignTypedDataFn,
 } from "./escrow-payment";
 import { signRequestReadAuthorization } from "./request-authorization";
+import type { PaidReadRecovery } from "./paid-read";
 import type { RequestAuthorization } from "../connect/protocol";
 import {
   readPersonalServerData,
@@ -191,6 +192,11 @@ export interface DirectDataControllerConfig {
    * re-sign a payment.
    */
   personalServerTransportRetry?: PersonalServerTransportRetryOptions;
+  /**
+   * Durable recovery for receipt-bound paid reads. The operation ID is
+   * derived from the access request and scope so it survives handoff.
+   */
+  paidRead?: Omit<PaidReadRecovery, "operationId">;
   /**
    * Moksha test credit (testnet only).
    *
@@ -713,7 +719,7 @@ export function createDirectDataController(
       const status = await requireReadReady(input.requestId);
       const scope = resolveRequestedScope(status, input.scope);
 
-      const result = await readScope<T>(status, scope);
+      const result = await readScope<T>(input.requestId, status, scope);
       if (input.acknowledge !== false) {
         await acknowledgeQuietly(input.requestId);
       }
@@ -735,7 +741,7 @@ export function createDirectDataController(
       // race on the payment nonce.
       for (const scope of scopes) {
         try {
-          results[scope] = await readScope<T>(status, scope);
+          results[scope] = await readScope<T>(input.requestId, status, scope);
         } catch (error) {
           errors[scope] =
             error instanceof Error ? error : new Error(String(error));
@@ -856,11 +862,12 @@ export function createDirectDataController(
   }
 
   async function readScope<T>(
+    requestId: string,
     status: AccessRequestStatus,
     scope: string,
   ): Promise<ApprovedDataResult<T>> {
     try {
-      return await readScopeOnce<T>(status, scope);
+      return await readScopeOnce<T>(requestId, status, scope);
     } catch (error) {
       const autoTopUp =
         network === "moksha" && config.testCredit?.autoTopUp === true;
@@ -871,11 +878,12 @@ export function createDirectDataController(
       if (credit.status === "refused") {
         throw error;
       }
-      return readScopeOnce<T>(status, scope);
+      return readScopeOnce<T>(requestId, status, scope);
     }
   }
 
   async function readScopeOnce<T>(
+    requestId: string,
     status: AccessRequestStatus,
     scope: string,
   ): Promise<ApprovedDataResult<T>> {
@@ -888,6 +896,10 @@ export function createDirectDataController(
       escrow,
       fetchFn: config.personalServerFetch,
       transportRetry: config.personalServerTransportRetry,
+      paidRead: config.paidRead && {
+        ...config.paidRead,
+        operationId: JSON.stringify([requestId, scope]),
+      },
     });
     return { scope, data: result.data as T, payment: result.payment };
   }

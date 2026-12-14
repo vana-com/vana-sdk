@@ -9,8 +9,11 @@ import { wrapToHybridDeterministic } from "../tests/helpers/hybrid-deterministic
 import {
   CodeWrapSchema,
   DelegateHybridWrapSchema,
+  HYBRID_CT_LENGTH,
   WrapSchema,
   ctHash,
+  delegateId,
+  hybridDelegateId,
   wrapToHybrid,
   type Wrap,
 } from "../crypto/drk/wraps";
@@ -101,7 +104,7 @@ async function transition(
 
 describe("key_state hash and signature (spec 4.5)", () => {
   it("publishes a schema-valid record with the real code wrap, then the KRS wrap", () => {
-    expect(fixture.version).toBe(4);
+    expect(fixture.version).toBe(5);
     expect(KeyStateSchema.parse(fixture.keyState.record)).toEqual(record);
     expect(record.wraps).toEqual([codeWrap, krsWrap]);
   });
@@ -240,6 +243,23 @@ describe("parseKeyState", () => {
     expect(() => parseKeyState({ ...record, extra: 1 })).toThrow(ZodError);
   });
 
+  it("rejects a record whose JSON text carries a __proto__ member", () => {
+    // JSON.parse creates an own __proto__ member; object spread and zod's
+    // strict check would otherwise drop it, so the record would hash like the
+    // clean one while the owner never signed that member.
+    const top = `{"__proto__":{"x":1},${fixture.keyState.jcs.slice(1)}`;
+    const inWrap = fixture.keyState.jcs.replace(
+      '"wraps":[{',
+      '"wraps":[{"__proto__":{"x":1},',
+    );
+    expect(inWrap).not.toBe(fixture.keyState.jcs);
+    for (const text of [top, inWrap]) {
+      const value = JSON.parse(text) as unknown;
+      expect(() => parseKeyState(value)).toThrow(ZodError);
+      expect(KeyStateSchema.safeParse(value).success).toBe(false);
+    }
+  });
+
   it("rejects wraps that fail the strict per-kind schemas", () => {
     expect(() =>
       parseKeyState({ ...record, wraps: [{ kind: "delegate" }] }),
@@ -340,6 +360,21 @@ describe("validateKeyStateTransition (spec 4.6 PUT)", () => {
       ok: false,
       code: "SCHEMA_INVALID",
     });
+  });
+
+  it("rejects a record parsed from JSON text with a __proto__ member (SCHEMA_INVALID)", async () => {
+    const text = `{"__proto__":{"x":1},${fixture.keyState.jcs.slice(1)}`;
+    const polluted = JSON.parse(text) as KeyState;
+    // Signed over the clean record: the signature would otherwise verify.
+    expect(
+      await validateKeyStateTransition(null, polluted, signature, config, {
+        delegateCiphertexts: fixture.putBody.body.delegateCiphertexts,
+      }),
+    ).toMatchObject({ ok: false, code: "SCHEMA_INVALID", path: "__proto__" });
+    const body = JSON.parse(
+      `{"keyState":${text},"signature":"${signature}"}`,
+    ) as unknown;
+    expect(() => parsePutKeyStateBody(body)).toThrow(ZodError);
   });
 
   it("reports the signer check before the rootVer check", async () => {
@@ -476,6 +511,71 @@ describe("validateKeyStateTransition (spec 4.6 PUT)", () => {
   });
 });
 
+describe("validateKeyStateTransition: wrap ids (WRAP_ID_MISMATCH)", () => {
+  const otherId = "cd".repeat(32);
+
+  it("requires a delegate wrap's id to be delegateId(pub)", async () => {
+    const serverWrap = wrapsFixture.delegate.server.wrap;
+    expect(delegateId(hexToBytes(`0x${serverWrap.pub}`))).toBe(delegateWrap.id);
+    const renamed = wrap({ ...delegateWrap, id: otherId });
+    expect(
+      await transition(null, next({ wraps: [codeWrap, krsWrap, renamed] })),
+    ).toMatchObject({ ok: false, code: "WRAP_ID_MISMATCH" });
+    // An id that is right for another key is still wrong for this pub.
+    const swapped = wrap({ ...delegateWrap, id: krsWrap.id });
+    expect(
+      await transition(null, next({ wraps: [codeWrap, swapped] })),
+    ).toMatchObject({ ok: false, code: "WRAP_ID_MISMATCH" });
+  });
+
+  it("requires a delegate-hybrid wrap's id to be hybridDelegateId(pub, kemPub)", async () => {
+    expect(
+      hybridDelegateId(
+        hexToBytes(`0x${krsWrap.pub}`),
+        hexToBytes(`0x${krsWrap.kemPub}`),
+      ),
+    ).toBe(krsWrap.id);
+    const renamed = wrap({ ...krsWrap, id: otherId });
+    expect(
+      await transition(null, next({ wraps: [codeWrap, renamed] }), {
+        storedCiphertextPairs: [[otherId, krsWrap.ctHash]],
+      }),
+    ).toMatchObject({ ok: false, code: "WRAP_ID_MISMATCH" });
+    // Same id, another kemPub (the device key): the id no longer covers it.
+    const kem = ml_kem768.keygen(
+      hexToBytes(`0x${wrapsFixture.inputs.deviceKemSeed64}`),
+    );
+    const otherKem = wrap({
+      ...krsWrap,
+      kemPub: Buffer.from(kem.publicKey).toString("hex"),
+    });
+    expect(
+      await transition(null, next({ wraps: [codeWrap, otherKem] })),
+    ).toMatchObject({ ok: false, code: "WRAP_ID_MISMATCH" });
+  });
+
+  it("checks ids after the legacy-v1 checks and before DUPLICATE_WRAP_ID", async () => {
+    const renamed = wrap({ ...delegateWrap, id: otherId });
+    // Two wraps under the same wrong id: the id check wins.
+    expect(
+      await transition(
+        null,
+        next({ wraps: [codeWrap, renamed, withOtherCt(renamed)] }),
+      ),
+    ).toMatchObject({ ok: false, code: "WRAP_ID_MISMATCH" });
+    const stored = next({ wraps: [codeWrap, legacyWrap] });
+    expect(
+      await transition(
+        stored,
+        next({
+          rootVer: 2,
+          wraps: [codeWrap, withOtherCt(legacyWrap), renamed],
+        }),
+      ),
+    ).toMatchObject({ ok: false, code: "LEGACY_WRAP_ALTERED" });
+  });
+});
+
 describe("PUT body (drk-spec items 15, 21)", () => {
   const body = fixture.putBody.body;
 
@@ -594,6 +694,43 @@ describe("validateKeyStateTransition: wrap roles and ciphertexts (drk-spec item 
         delegateCiphertexts: { [krsWrap.id]: krsCt.toUpperCase() },
       }),
     ).toMatchObject({ ok: false, code: "CIPHERTEXT_MISMATCH" });
+  });
+
+  it("refuses a delegate-hybrid ciphertext that is not 1257 bytes even when it hashes to ctHash (CIPHERTEXT_LENGTH)", async () => {
+    expect(hexToBytes(`0x${krsCt}`).length).toBe(HYBRID_CT_LENGTH);
+    for (const ct of [krsCt.slice(0, -2), `${krsCt}00`, "00"]) {
+      const candidate = next({
+        wraps: [codeWrap, wrap({ ...krsWrap, ctHash: ctHash(ct) })],
+      });
+      expect(
+        await transition(null, candidate, {
+          delegateCiphertexts: { [krsWrap.id]: ct },
+        }),
+      ).toMatchObject({ ok: false, code: "CIPHERTEXT_LENGTH" });
+    }
+  });
+
+  it("orders NOT_ALLOWED before LENGTH before MISMATCH", async () => {
+    const second = await secondHybrid();
+    const candidate = next({ wraps: [codeWrap, krsWrap, second.wrap] });
+    // A tampered (right length) entry first, a short entry second: every
+    // entry is length-checked before any hash is compared.
+    expect(
+      await transition(null, candidate, {
+        delegateCiphertexts: {
+          [krsWrap.id]: tamperedCt,
+          [second.wrap.id]: second.ct.slice(0, -2),
+        },
+      }),
+    ).toMatchObject({ ok: false, code: "CIPHERTEXT_LENGTH" });
+    expect(
+      await transition(null, candidate, {
+        delegateCiphertexts: {
+          [krsWrap.id]: krsCt.slice(0, -2),
+          [strangerId]: krsCt,
+        },
+      }),
+    ).toMatchObject({ ok: false, code: "CIPHERTEXT_NOT_ALLOWED" });
   });
 
   it("requires every delegate-hybrid ciphertext to be stored or supplied (CIPHERTEXT_MISSING)", async () => {

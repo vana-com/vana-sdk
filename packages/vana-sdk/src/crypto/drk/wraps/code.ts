@@ -13,6 +13,7 @@ import {
   assertDrkId,
   assertLength,
   bytesToHexNoPrefix,
+  drkIdFromDrk,
   hexToBytesNoPrefix,
   normalizeOwner,
   randomBytes,
@@ -191,7 +192,8 @@ export async function wrapToCode(params: WrapToCodeParams): Promise<CodeWrap> {
  *
  * @returns The 32-byte DRK.
  * @throws {WrapError} `INVALID_INPUT` when the wrap is malformed;
- *   `DECRYPT_FAILED` on a wrong code or a wrap bound to another owner or key.
+ *   `DECRYPT_FAILED` on a wrong code or a wrap bound to another owner or key;
+ *   `BINDING_MISMATCH` when the opened DRK does not hash to `expected.drkId`.
  */
 export async function unwrapCode(
   wrap: CodeWrap,
@@ -207,10 +209,20 @@ export async function unwrapCode(
   const nonce = hexToBytesNoPrefix(wrap.nonce, "nonce", 12);
   const ct = hexToBytesNoPrefix(wrap.ct, "ct", 32 + 16);
   const kek = await codeKek(code16, codeSalt(owner, drkId));
-  return aesGcmOpen(
+  const drk = await aesGcmOpen(
     kek,
     nonce,
     ct,
     commonAad(owner, drkId, "factor:code", "code"),
   );
+  // The AAD binds the label, not the key: a writer can seal another DRK under
+  // the record's drkId, so the opened key must hash to that drkId.
+  if (drkIdFromDrk(drk) !== drkId) {
+    drk.fill(0);
+    throw new WrapError(
+      "factor:code wrap carries a DRK whose drkId is not the expected one",
+      "BINDING_MISMATCH",
+    );
+  }
+  return drk;
 }

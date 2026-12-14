@@ -4,11 +4,14 @@
  * Every hash over a JSON value in the DRK protocol (spec section 4.1) is over
  * its JCS encoding. The encoder here covers the JSON subset the protocol uses:
  * objects, arrays, strings, safe integers, booleans and `null`. For that
- * subset, JCS is exactly `JSON.stringify` with no whitespace and every object
- * recursively sorted by key in UTF-16 code unit order, which is the default
- * `Array.prototype.sort` order for strings. Fractional numbers, numbers outside
- * the safe-integer range, `undefined`, bigints, functions and symbols are
- * rejected so that an encoding never silently differs from another runtime.
+ * subset, JCS is ECMAScript string and integer serialization with no
+ * whitespace and every object's members sorted by key in UTF-16 code unit
+ * order, which is the default `Array.prototype.sort` order for strings. The
+ * text is built member by member, so integer-like keys sort as strings
+ * (`"10"` before `"9"`). Fractional numbers, numbers outside the safe-integer
+ * range, `undefined`, bigints, functions, symbols and an own `__proto__`
+ * member are rejected so that an encoding never silently differs from
+ * another runtime.
  *
  * @category Protocol
  */
@@ -42,14 +45,23 @@ export class CanonicalJsonError extends VanaError {
   }
 }
 
-function canonicalize(value: unknown, path: string): CanonicalJsonValue {
+/**
+ * Encodes `value` as canonical JSON text. The text is built directly rather
+ * than by re-inserting sorted keys into an object and calling
+ * `JSON.stringify`: an object always enumerates integer-like keys such as
+ * `"10"` and `"9"` first in numeric order, and assigning `__proto__` sets the
+ * prototype instead of creating a member.
+ */
+function encode(value: unknown, path: string): string {
   if (value === null) {
-    return null;
+    return "null";
   }
   switch (typeof value) {
     case "string":
+      // ECMAScript string serialization is the JCS string encoding.
+      return JSON.stringify(value);
     case "boolean":
-      return value;
+      return value ? "true" : "false";
     case "number":
       if (!Number.isSafeInteger(value)) {
         throw new CanonicalJsonError(
@@ -57,8 +69,8 @@ function canonicalize(value: unknown, path: string): CanonicalJsonValue {
           path,
         );
       }
-      // Normalize -0 to 0 so the encoding is "0", never "-0" or "0" by accident.
-      return value === 0 ? 0 : value;
+      // -0 encodes as "0", never "-0".
+      return value === 0 ? "0" : String(value);
     case "object":
       break;
     default:
@@ -69,7 +81,11 @@ function canonicalize(value: unknown, path: string): CanonicalJsonValue {
   }
 
   if (Array.isArray(value)) {
-    return value.map((item, index) => canonicalize(item, `${path}[${index}]`));
+    const items: string[] = [];
+    for (let index = 0; index < value.length; index++) {
+      items.push(encode(value[index], `${path}[${index}]`));
+    }
+    return `[${items.join(",")}]`;
   }
 
   // Only plain objects are JSON objects; a Date, Uint8Array or Map would
@@ -80,9 +96,18 @@ function canonicalize(value: unknown, path: string): CanonicalJsonValue {
   }
 
   const source = value as Record<string, unknown>;
-  const sorted: { [key: string]: CanonicalJsonValue } = {};
+  const members: string[] = [];
   // Default sort compares UTF-16 code units, which is the JCS key order.
   for (const key of Object.keys(source).sort()) {
+    if (key === "__proto__") {
+      // JSON.parse creates it as an own member, but most consumers of the
+      // decoded value (object spread, zod, assignment) drop it or treat it as
+      // the prototype, so a record carrying it is refused outright.
+      throw new CanonicalJsonError(
+        "An own __proto__ member is not allowed",
+        `${path}.${key}`,
+      );
+    }
     const member = source[key];
     if (member === undefined) {
       throw new CanonicalJsonError(
@@ -90,9 +115,9 @@ function canonicalize(value: unknown, path: string): CanonicalJsonValue {
         `${path}.${key}`,
       );
     }
-    sorted[key] = canonicalize(member, `${path}.${key}`);
+    members.push(`${JSON.stringify(key)}:${encode(member, `${path}.${key}`)}`);
   }
-  return sorted;
+  return `{${members.join(",")}}`;
 }
 
 /**
@@ -101,10 +126,10 @@ function canonicalize(value: unknown, path: string): CanonicalJsonValue {
  * @param value - Objects, arrays, strings, safe integers, booleans or `null`.
  * @returns Whitespace-free JSON with every object key-sorted by UTF-16 code unit.
  * @throws {CanonicalJsonError} If the value contains a non-integer number,
- *   `undefined`, a bigint, a function or a symbol.
+ *   `undefined`, a bigint, a function, a symbol or an own `__proto__` member.
  */
 export function canonicalJson(value: unknown): string {
-  return JSON.stringify(canonicalize(value, "$"));
+  return encode(value, "$");
 }
 
 /**

@@ -1,6 +1,6 @@
 {
   "_comment": "DRK v1 protocol vectors (spec sections 4.1, 4.2, 4.5, 4.6, 4.7, 4.9; drk-spec items 14 to 17, 19, 21 to 24) computed from stage2pq/vector-inputs.json. Every secp256k1 key is named by a *KeyIndex integer and is that integer as a 32-byte big-endian scalar (drk-spec item 24); ML-KEM key pairs are given as 64-byte keygen seeds (d || z). Hex is lowercase without 0x unless it is an Ethereum value (addresses, digests, signatures, 0x-prefixed fields the wire carries that way).",
-  "version": 4,
+  "version": 5,
   "domain": {
     "_comment": "Spec 4.1: the gateway's EIP-712 domain, verifyingContract = DATA_PORTABILITY_SERVER_CONTRACT (serverRegistrationDomain in eip712.ts).",
     "name": "Vana Data Portability",
@@ -116,7 +116,7 @@
     "drk": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
   },
   "drkDelivery": {
-    "_comment": "Spec 4.9 (Enclave): DrkDelivery v2 plaintext. userPsId, epoch and enclaveAddress come from fixtures/moksha-identity.json; ownerAddress from the inputs; issuedAt = releaseExp; no capsule. json is the exact JSON.stringify text the SDK ECIES-encrypts to the enclave key (property order as shown). The sealed-secret submission for this ciphertext carries envelopeVersion 2.",
+    "_comment": "Spec 4.9 (Enclave): DrkDelivery v2 plaintext. userPsId, epoch and enclaveAddress come from fixtures/moksha-identity.json; ownerAddress from the inputs; issuedAt = releaseExp; no capsule. json is the exact JSON.stringify text the SDK ECIES-encrypts to the enclave key (property order as shown). The sealed-secret submission for this ciphertext carries envelopeVersion 2 and the delivery's drkId (drk-spec item 17); submission is one such body in wire order (buildDrkSealedSecretSubmission). Its ciphertext is one sample ECIES encryption of json to the moksha enclave key (publicKey in fixtures/moksha-identity.json); ECIES is randomized, so that field is not recomputable and only the field set, order and values other than ciphertext are vectors.",
     "envelopeVersion": 2,
     "plaintext": {
       "v": "vana.ps-enclave.delivery.v2",
@@ -129,6 +129,14 @@
       "streamRoot": "drk",
       "issuedAt": 1764676800
     },
-    "json": "{\"v\":\"vana.ps-enclave.delivery.v2\",\"userPsId\":\"0x99c9f5264868c19aaf3b0c31a975bbf12f782ff216d0288976304511989c315f\",\"epoch\":1,\"enclaveAddress\":\"0x874514D6b357922A498a3ebf1d6b06AA5D6655e1\",\"ownerAddress\":\"0x7e5f4552091a69125d5dfcb7b8c2659029395bdf\",\"drkId\":\"edef8e05fe21929a19b6476e76d4be60\",\"drk\":\"0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\",\"streamRoot\":\"drk\",\"issuedAt\":1764676800}"
+    "json": "{\"v\":\"vana.ps-enclave.delivery.v2\",\"userPsId\":\"0x99c9f5264868c19aaf3b0c31a975bbf12f782ff216d0288976304511989c315f\",\"epoch\":1,\"enclaveAddress\":\"0x874514D6b357922A498a3ebf1d6b06AA5D6655e1\",\"ownerAddress\":\"0x7e5f4552091a69125d5dfcb7b8c2659029395bdf\",\"drkId\":\"edef8e05fe21929a19b6476e76d4be60\",\"drk\":\"0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\",\"streamRoot\":\"drk\",\"issuedAt\":1764676800}",
+    "submission": {
+      "userPsId": "0x99c9f5264868c19aaf3b0c31a975bbf12f782ff216d0288976304511989c315f",
+      "epoch": 1,
+      "enclaveAddress": "0x874514D6b357922A498a3ebf1d6b06AA5D6655e1",
+      "ciphertext": "0x1cb537f15669179f7c1b479d9663cba1049144f16914e3de3adaf37d3b52aafac0762216d640b58a897ccd7c010ae66995490b35aa82d59c1977bca12333e3c000918f6cb867c0d70604c7707c77c22ffdc586b568f02a7e97e3f38818e7ec7fa5a429f54696754e3cfcf749b01dd4c43a44fa41ff5c83dbe789ebeee4a2da48cc0eab6a2d8ffea856d1b7e353d6163335409b9e71720e06e465edbfc9923f88b86e952fb82bcdeff4ba093cbaaa8de69bf84fbc43c20f95defbb9d8bdb2726ceb8706c35c60e4e969365abbf5291bcb74403485041645ebfc8fb28b2f99a5a38cc806a85e3e2915f00f70118f655c3e7d5e2f841ec8f9355fd320f9ddf2c8ce02e54f488793d2664fd8c9e33c93f9eae38c1b0ed5f56de0f230ec218ff3b5d5d01b874e6d9b4424ac5ea6e82097af2a19db88ef9bf0c2028981c3e51d14a47d11beb64fd76d1010c12b53417259aef8fde6ef0dac3df2aa3d6b26d40272520ff11406275a2ee53cdcb9092c5c5b217e3772754ed777ba1eee42d807a416395087d0c661fc7d30d4c6add84fec431005db7574c500fd224f23c9d7037447d824be81b90efb93c6bd32ea2221826c428657e52faf107081c19e88c2c0270f3bca8e40b13bbd818523d7c8e0373484d965d3635dabfd47cbda45914f3593ba133c66eb1c5e8c2b000ad9eca7ecd7a16c7e284f6b06600be8f8fe158b413e293c6c67fda6b6596e7abe1ae2e9bc94ddb8c15b",
+      "envelopeVersion": 2,
+      "drkId": "edef8e05fe21929a19b6476e76d4be60"
+    }
   }
 }

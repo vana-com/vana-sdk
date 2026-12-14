@@ -288,6 +288,7 @@ export {
   DrkDeliverySchema,
   parseDrkDelivery,
   buildDrkDelivery,
+  buildDrkSealedSecretSubmission,
   encryptDrkDelivery,
   type DrkCapsule,
   type DrkDelivery,

@@ -13,6 +13,7 @@
 import { sha256 } from "@noble/hashes/sha2";
 import {
   hashTypedData,
+  hexToBytes,
   isAddressEqual,
   recoverTypedDataAddress,
   toHex,
@@ -24,9 +25,12 @@ import {
 import { z } from "zod";
 import type { StreamRoot } from "../crypto/keys/keyring";
 import {
+  HYBRID_CT_LENGTH,
   HYBRID_KIND,
   WrapSchema,
   ctHash,
+  delegateId,
+  hybridDelegateId,
   type DelegateHybridWrap,
   type Wrap,
 } from "../crypto/drk/wraps";
@@ -65,18 +69,67 @@ export interface KeyState {
 const LOWERCASE_ADDRESS = /^0x[0-9a-f]{40}$/;
 const DRK_ID_HEX = /^[0-9a-f]{32}$/;
 
-/** Validates a `key_state` record parsed from JSON: exactly the fields of spec section 4.5, wraps under the strict per-kind schemas of section 4.4. */
-export const KeyStateSchema = z
-  .object({
-    v: z.literal(KEY_STATE_VERSION),
-    owner: z.string().regex(LOWERCASE_ADDRESS),
-    rootVer: z.number().int().min(1),
-    drkId: z.string().regex(DRK_ID_HEX),
-    streamRoot: z.enum(["drk", "legacy-v1"]),
-    createdAt: z.iso.datetime(),
-    wraps: z.array(WrapSchema),
-  })
-  .strict();
+/**
+ * Path of the first own `__proto__` member anywhere in a JSON-decoded value,
+ * or `null`. `JSON.parse` creates such a member, but a strict zod object does
+ * not see it and drops it, so without this check a record carrying it would
+ * parse and hash like the clean record.
+ */
+function ownProtoPath(value: unknown): PropertyKey[] | null {
+  if (value === null || typeof value !== "object") {
+    return null;
+  }
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      const inner = ownProtoPath(value[index]);
+      if (inner !== null) {
+        return [index, ...inner];
+      }
+    }
+    return null;
+  }
+  if (Object.prototype.hasOwnProperty.call(value, "__proto__")) {
+    return ["__proto__"];
+  }
+  for (const [key, member] of Object.entries(value)) {
+    const inner = ownProtoPath(member);
+    if (inner !== null) {
+      return [key, ...inner];
+    }
+  }
+  return null;
+}
+
+/**
+ * Validates a `key_state` record parsed from JSON: exactly the fields of spec
+ * section 4.5, wraps under the strict per-kind schemas of section 4.4, and no
+ * own `__proto__` member at any depth (drk-spec item 12).
+ */
+export const KeyStateSchema = z.preprocess(
+  (value, ctx) => {
+    const path = ownProtoPath(value);
+    if (path !== null) {
+      ctx.addIssue({
+        code: "custom",
+        message: "An own __proto__ member is not allowed",
+        path,
+        input: value,
+      });
+    }
+    return value;
+  },
+  z
+    .object({
+      v: z.literal(KEY_STATE_VERSION),
+      owner: z.string().regex(LOWERCASE_ADDRESS),
+      rootVer: z.number().int().min(1),
+      drkId: z.string().regex(DRK_ID_HEX),
+      streamRoot: z.enum(["drk", "legacy-v1"]),
+      createdAt: z.iso.datetime(),
+      wraps: z.array(WrapSchema),
+    })
+    .strict(),
+);
 
 /**
  * Parses and validates a `key_state` record.
@@ -213,7 +266,14 @@ export async function verifyKeyStateRecord(
   return verifyKeyStateSignature(config, record, signature);
 }
 
-/** Stable codes for the PUT checks of spec section 4.6, in check order. */
+/**
+ * Stable codes for the PUT checks of spec section 4.6, in check order.
+ *
+ * @remarks
+ * `VERSION_UNSUPPORTED` and `STREAM_ROOT_INVALID` cannot fire: the strict
+ * schema refuses those values first as `SCHEMA_INVALID`. They stay in the
+ * list because the gateway mirror names them; treat them as reserved.
+ */
 export type KeyStateTransitionCode =
   | "SCHEMA_INVALID"
   | "SIGNER_MISMATCH"
@@ -228,8 +288,10 @@ export type KeyStateTransitionCode =
   | "LEGACY_WRAP_COUNT"
   | "LEGACY_WRAP_DROPPED"
   | "LEGACY_WRAP_ALTERED"
+  | "WRAP_ID_MISMATCH"
   | "DUPLICATE_WRAP_ID"
   | "CIPHERTEXT_NOT_ALLOWED"
+  | "CIPHERTEXT_LENGTH"
   | "CIPHERTEXT_MISMATCH"
   | "CIPHERTEXT_MISSING";
 
@@ -304,17 +366,21 @@ function pairKey(id: string, hash: string): string {
  * 4.6, in the spec's order, and stops at the first failure.
  *
  * @remarks
- * Order: `SCHEMA_INVALID` (strict schema, drk-spec item 15); signer; `v`;
+ * Order: `SCHEMA_INVALID` (strict schema, drk-spec item 15, including an
+ * own `__proto__` member at any depth); signer; `v`;
  * rootVer; drkId, createdAt and streamRoot unchanged; streamRoot value;
  * code and legacy-v1 wrap counts; stored legacy-v1 wrap kept byte-identical;
+ * `WRAP_ID_MISMATCH` (a delegate wrap whose id is not `delegateId(pub)`, a
+ * delegate-hybrid wrap whose id is not `hybridDelegateId(pub, kemPub)`);
  * duplicate ids; then, after every other check has
- * passed, the three ciphertext checks of drk-spec item 21 in this order:
+ * passed, the four ciphertext checks of drk-spec item 21 in this order:
  * `CIPHERTEXT_NOT_ALLOWED` (an entry whose id is not a delegate-hybrid wrap of
- * the record, which covers plain delegate ids), `CIPHERTEXT_MISMATCH`
- * (`SHA-256(ct)` is not the wrap's `ctHash`, including a `ct` that is not
- * lowercase hex), `CIPHERTEXT_MISSING` (a delegate-hybrid wrap whose pair is
- * neither stored nor supplied). Each ciphertext check runs over every entry
- * before the next one starts.
+ * the record, which covers plain delegate ids), `CIPHERTEXT_LENGTH` (a value
+ * that is not `HYBRID_CT_LENGTH` = 1257 bytes, i.e. 2514 hex characters),
+ * `CIPHERTEXT_MISMATCH` (`SHA-256(ct)` is not the wrap's `ctHash`, including
+ * a `ct` that is not lowercase hex), `CIPHERTEXT_MISSING` (a delegate-hybrid
+ * wrap whose pair is neither stored nor supplied). Each ciphertext check runs
+ * over every entry before the next one starts.
  *
  * Role-kind pairing (role `krs` only on kind `delegate-hybrid`, and that
  * kind only with role `krs`) is enforced by the strict wrap schemas, so a
@@ -423,6 +489,16 @@ export async function validateKeyStateTransition(
     }
   }
 
+  for (const wrap of next.wraps) {
+    const expectedId = expectedWrapId(wrap);
+    if (expectedId !== null && wrap.id !== expectedId) {
+      return reject(
+        "WRAP_ID_MISMATCH",
+        `Wrap id ${wrap.id} is not the id of its holder keys`,
+      );
+    }
+  }
+
   const ids = new Set<string>();
   for (const wrap of next.wraps) {
     if (ids.has(wrap.id)) {
@@ -434,7 +510,25 @@ export async function validateKeyStateTransition(
   return checkCiphertexts(next, options);
 }
 
-/** The three ciphertext checks of drk-spec item 21, after every 4.6 check. */
+/**
+ * The id a delegate-kind wrap must carry: `delegateId(pub)` or
+ * `hybridDelegateId(pub, kemPub)`; `null` for the kinds with a fixed id,
+ * which the schema pins.
+ */
+function expectedWrapId(wrap: Wrap): string | null {
+  if (wrap.kind === "delegate") {
+    return delegateId(hexToBytes(`0x${wrap.pub}`));
+  }
+  if (wrap.kind === HYBRID_KIND) {
+    return hybridDelegateId(
+      hexToBytes(`0x${wrap.pub}`),
+      hexToBytes(`0x${wrap.kemPub}`),
+    );
+  }
+  return null;
+}
+
+/** The ciphertext checks of drk-spec item 21, after every 4.6 check. */
 function checkCiphertexts(
   next: KeyState,
   options: KeyStateTransitionOptions,
@@ -458,6 +552,16 @@ function checkCiphertexts(
       return reject(
         "CIPHERTEXT_NOT_ALLOWED",
         `delegateCiphertexts.${id} is not a delegate-hybrid wrap of the record`,
+      );
+    }
+  }
+  for (const [id, ct] of supplied) {
+    // Lowercase hex is left to the hash check, so a non-hex value of the
+    // right length is still CIPHERTEXT_MISMATCH.
+    if (typeof ct !== "string" || ct.length !== HYBRID_CT_LENGTH * 2) {
+      return reject(
+        "CIPHERTEXT_LENGTH",
+        `delegateCiphertexts.${id} must be ${HYBRID_CT_LENGTH} bytes`,
       );
     }
   }
@@ -525,8 +629,9 @@ export interface PutKeyStateBody {
  * Strict schema of {@link PutKeyStateBody}: unknown keys refused at both
  * levels, `keyState` under {@link KeyStateSchema}, map keys 32-byte lowercase
  * hex, values non-empty lowercase hex of whole bytes. The ciphertext length is
- * not pinned here, so a wrong or plain-delegate ciphertext reaches
- * {@link validateKeyStateTransition} and gets its specific code.
+ * not pinned here, so a wrong-length or plain-delegate ciphertext reaches
+ * {@link validateKeyStateTransition} and gets its specific code
+ * (`CIPHERTEXT_NOT_ALLOWED` or `CIPHERTEXT_LENGTH`).
  */
 export const PutKeyStateBodySchema = z
   .object({

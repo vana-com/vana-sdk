@@ -4,8 +4,8 @@
  * `DrkDelivery` is the version 2 successor of `MasterSignatureDelivery`: the
  * same ECIES box to the attested enclave key, the same response shape, a
  * different plaintext. The sealed-secret submission for this type carries
- * `envelopeVersion: 2` beside the opaque ciphertext because the gateway cannot
- * read the version from the ciphertext; the gateway keys `sealed_secrets` by
+ * `envelopeVersion: 2` and the delivery's `drkId` beside the opaque
+ * ciphertext because the gateway cannot read either from the ciphertext; the gateway keys `sealed_secrets` by
  * `(userPsId, epoch, envelopeVersion)` so a version 2 secret seals beside the
  * version 1 secret of the same epoch.
  *
@@ -23,6 +23,7 @@ import {
 import { publicKeyToAddress } from "viem/accounts";
 import { z } from "zod";
 import { drkId } from "../crypto/drk/drk";
+import { WrapError } from "../crypto/drk/wraps/types";
 import { serializeECIES, type ECIESProvider } from "../crypto/ecies/interface";
 import {
   MASTER_SIGNATURE_DELIVERY_MAX_AGE_SECONDS,
@@ -68,9 +69,19 @@ export interface DrkDelivery {
   capsule?: DrkCapsule;
 }
 
-/** Enclave-bound version 2 ciphertext submitted for sealing. */
+/**
+ * Enclave-bound version 2 ciphertext submitted for sealing.
+ *
+ * @remarks
+ * `drkId` is the drkId of the delivered DRK. The gateway cannot read the
+ * ciphertext, so it refuses a version 2 seal whose `drkId` is not the one in
+ * the owner's signed key_state record; the enclave in turn refuses a
+ * delivery whose `drkId(drk)` differs from the record's drkId.
+ */
 export interface DrkSealedSecretSubmission extends SealedSecretSubmission {
   envelopeVersion: typeof DRK_SEALED_ENVELOPE_VERSION;
+  /** 32 lowercase hex characters: the delivery's `drkId`. */
+  drkId: string;
 }
 
 /** Secrets the device delivers beside the evidence-derived fields. */
@@ -93,29 +104,48 @@ export const DrkCapsuleSchema = z.object({
   ct: z.string().regex(CAPSULE_CT_HEX),
 });
 
-/** Validates a decrypted version 2 delivery. */
-export const DrkDeliverySchema = z.object({
-  v: z.literal(DRK_DELIVERY_VERSION),
-  userPsId: z.string().regex(BYTES32_HEX),
-  epoch: z.number().int().min(0),
-  enclaveAddress: z.string().regex(ADDRESS_HEX),
-  ownerAddress: z.string().regex(ADDRESS_HEX),
-  drkId: z.string().regex(/^[0-9a-f]{32}$/),
-  drk: z.string().regex(/^0x[0-9a-f]{64}$/),
-  streamRoot: z.enum(["drk", "legacy-v1"]),
-  issuedAt: z.number().int().min(0),
-  capsule: DrkCapsuleSchema.optional(),
-});
+/** Validates a decrypted version 2 delivery; unknown keys are refused. */
+export const DrkDeliverySchema = z
+  .object({
+    v: z.literal(DRK_DELIVERY_VERSION),
+    userPsId: z.string().regex(BYTES32_HEX),
+    epoch: z.number().int().min(0),
+    enclaveAddress: z.string().regex(ADDRESS_HEX),
+    ownerAddress: z.string().regex(ADDRESS_HEX),
+    drkId: z.string().regex(/^[0-9a-f]{32}$/),
+    drk: z.string().regex(/^0x[0-9a-f]{64}$/),
+    streamRoot: z.enum(["drk", "legacy-v1"]),
+    issuedAt: z.number().int().min(0),
+    // Strict inside a delivery; buildDrkDelivery copies only nonce and ct.
+    capsule: DrkCapsuleSchema.strict().optional(),
+  })
+  .strict();
 
 /**
  * Parses and validates a decrypted delivery plaintext.
  *
+ * @remarks
+ * The declared `drkId` is only a label: the delivery is refused unless
+ * `drkId(drk)` equals it. The holder must still compare that drkId with the
+ * owner's signed key_state record before adopting the key.
+ *
  * @param value - JSON-decoded plaintext.
  * @returns The typed delivery.
  * @throws {ZodError} If the plaintext does not match the version 2 shape.
+ * @throws {WrapError} `BINDING_MISMATCH` if `drk` does not hash to `drkId`.
  */
 export function parseDrkDelivery(value: unknown): DrkDelivery {
-  return DrkDeliverySchema.parse(value) as DrkDelivery;
+  const delivery = DrkDeliverySchema.parse(value) as DrkDelivery;
+  const key = fromHex(delivery.drk, "bytes");
+  const actual = drkId(key);
+  key.fill(0);
+  if (actual !== delivery.drkId) {
+    throw new WrapError(
+      "Delivery drk does not hash to its declared drkId",
+      "BINDING_MISMATCH",
+    );
+  }
+  return delivery;
 }
 
 // Same check as identity.ts's private assertUncompressedKey; not exported there.
@@ -202,4 +232,26 @@ export async function encryptDrkDelivery(
   const encrypted = await ecies.encrypt(fromHex(publicKey, "bytes"), plaintext);
 
   return `0x${serializeECIES(encrypted)}`;
+}
+
+/**
+ * Builds the sealed-secret submission for an encrypted DRK delivery, with
+ * `envelopeVersion: 2` and the delivery's `drkId` beside the ciphertext.
+ *
+ * @param delivery - The plaintext delivery that `ciphertext` encrypts.
+ * @param ciphertext - The output of {@link encryptDrkDelivery} for `delivery`.
+ * @returns The submission body, properties in wire order.
+ */
+export function buildDrkSealedSecretSubmission(
+  delivery: DrkDelivery,
+  ciphertext: Hex,
+): DrkSealedSecretSubmission {
+  return {
+    userPsId: delivery.userPsId,
+    epoch: delivery.epoch,
+    enclaveAddress: delivery.enclaveAddress,
+    ciphertext,
+    envelopeVersion: DRK_SEALED_ENVELOPE_VERSION,
+    drkId: delivery.drkId,
+  };
 }

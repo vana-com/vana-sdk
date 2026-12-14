@@ -12,7 +12,12 @@ key_state v2 and the ReleaseChallenge with its bytes32 deviceKeysId (item 16, re
 drk-spec.md items 11, 15, 16, 19-23 and stage2pq/vector-inputs.json. ML-KEM via kyber-py
 (FIPS 203 final), cross-checked against OpenSSL through `cryptography` when available.
 
-Run:  .venv/bin/python -I ref.py  ->  writes ref-vectors.json next to this file.
+Stage 3 (drk-spec revision of 2026-12-14): stage3() adds an independent canonical JSON (item 13,
+UTF-16 key order, own `__proto__` refused), the WRAP_ID_MISMATCH and item 21 ciphertext codes
+(item 15), the DrkDelivery v2 sealed-secret submission shape with its drkId (item 17) and the key
+acceptance rule (item 25). Outputs `s3_drkDeliveryV2` and `s3_selfChecks`.
+
+Run:  <venv outside the repo>/bin/python -I ref.py  ->  writes ref-vectors.json next to this file.
 """
 import hashlib
 import hmac
@@ -216,6 +221,110 @@ def manual_eip712_digest(domain: dict, primary: str, type_str: str, encoded_fiel
     )
     hs = keccak(keccak(text=type_str) + encoded_fields)
     return keccak(b"\x19\x01" + ds + hs), ds, hs
+
+
+# --------------------------------------------------------------------------
+# drk-spec item 13: canonical JSON (RFC 8785 over the value space used here), written
+# independently of the `jcs` package, which does not refuse an own `__proto__` member.
+# --------------------------------------------------------------------------
+MAX_SAFE_INT = 2**53 - 1
+
+
+class CanonicalJsonError(ValueError):
+    pass
+
+
+def _canon_str(s: str) -> str:
+    # RFC 8785 3.2.2.2: ECMAScript JSON.stringify string form. Python's json.dumps with
+    # ensure_ascii=False emits the same escapes (\b \t \n \f \r \" \\ and lowercase \u00xx).
+    return json.dumps(s, ensure_ascii=False)
+
+
+def canonical_json(v) -> bytes:
+    def enc(x) -> str:
+        if x is None:
+            return "null"
+        if x is True:
+            return "true"
+        if x is False:
+            return "false"
+        if isinstance(x, int):
+            if not -MAX_SAFE_INT <= x <= MAX_SAFE_INT:
+                raise CanonicalJsonError("unsafe integer")
+            return str(x)
+        if isinstance(x, float):
+            raise CanonicalJsonError("non-integer number")
+        if isinstance(x, str):
+            return _canon_str(x)
+        if type(x) is list:
+            return "[" + ",".join(enc(e) for e in x) + "]"
+        if type(x) is dict:
+            for k in x:
+                if not isinstance(k, str):
+                    raise CanonicalJsonError("non-string key")
+                if k == "__proto__":
+                    raise CanonicalJsonError("own __proto__ member")
+            # members ordered by key in UTF-16 code units, text built member by member
+            keys = sorted(x, key=lambda k: k.encode("utf-16-be", "surrogatepass"))
+            return "{" + ",".join(_canon_str(k) + ":" + enc(x[k]) for k in keys) + "}"
+        raise CanonicalJsonError(f"non-plain value {type(x).__name__}")
+
+    return enc(v).encode("utf-8")
+
+
+def parse_record_text(text: str):
+    """Item 12: a record whose JSON text has a `__proto__` member at any depth is SCHEMA_INVALID.
+    Checked on the decoded key, so an escaped spelling (`__pro\\u0074o__`) is caught too."""
+    def hook(pairs):
+        if any(k == "__proto__" for k, _ in pairs):
+            raise CanonicalJsonError("SCHEMA_INVALID")
+        return dict(pairs)
+    return json.loads(text, object_pairs_hook=hook)
+
+
+def canonical_json_self_checks() -> list:
+    assert canonical_json({"9": 1, "10": 2, "a": 3}) == b'{"10":2,"9":1,"a":3}'
+    # UTF-16 code units, not code points: U+1F600 (D83D DE00) sorts before U+FFFF
+    assert canonical_json({"￿": 1, "\U0001F600": 2}) == '{"\U0001F600":2,"￿":1}'.encode()
+    assert canonical_json({"￿": 1, "\U0001F600": 2}) == jcs.canonicalize({"￿": 1, "\U0001F600": 2})
+    for bad in ({"__proto__": 1}, {"a": [{"__proto__": None}]}, {"x": 1.5}, {"x": 2**53},
+                {"x": b"\x00"}, {"x": (1, 2)}):
+        try:
+            canonical_json(bad)
+            raise AssertionError(f"canonical_json accepted {bad!r}")
+        except CanonicalJsonError:
+            pass
+    for text in ('{"a":{"__proto__":{}}}', '{"wraps":[{"__proto__":1}]}', '{"__pro\\u0074o__":1}'):
+        try:
+            parse_record_text(text)
+            raise AssertionError(f"parse accepted {text}")
+        except CanonicalJsonError:
+            pass
+    return ["jcs: '10' < '9' < 'a' (UTF-16 code units)",
+            "jcs: U+1F600 < U+FFFF (code units, not code points)",
+            "jcs: own __proto__ refused at any depth (also escaped spelling, in record text)",
+            "jcs: non-integer, unsafe integer and non-plain values refused"]
+
+
+# --------------------------------------------------------------------------
+# drk-spec item 25: key acceptance
+# --------------------------------------------------------------------------
+class BindingMismatch(ValueError):
+    pass
+
+
+def drk_id_of(drk: bytes) -> str:
+    return sha256(b"vana-drk-id/v1" + drk)[:16].hex()
+
+
+def accept_drk(drk: bytes, record_drk_id: str, held: bytes = None) -> bytes:
+    """Accept a carried DRK only if drkId(drk) is the signed record's drkId, and never replace a
+    DRK already held by a different one (the DRK cannot rotate in this version)."""
+    if drk_id_of(drk) != record_drk_id:
+        raise BindingMismatch("BINDING_MISMATCH")
+    if held is not None and held != drk:
+        raise BindingMismatch("replacement refused")
+    return drk
 
 
 # --------------------------------------------------------------------------
@@ -541,6 +650,168 @@ def stage2(out, inp1, owner, owner20, owner_priv, drk, drk_id, drk_id16, code_no
 
 
 # --------------------------------------------------------------------------
+# Stage 3 (drk-spec 2026-12-14): items 12, 13, 15, 17, 21, 25
+# --------------------------------------------------------------------------
+HYBRID_CT_LEN = 65 + KEM_CT_LEN + 88 + 16  # 1257
+
+
+def validate_wrap_ids_and_ciphertexts(record: dict, delegate_cts: dict, stored_pairs: set):
+    """The tail of the item 15 code order, after the schema and 4.6 checks the reference does not
+    model: WRAP_ID_MISMATCH, DUPLICATE_WRAP_ID, then item 21's codes, each run over every entry
+    before the next. Returns the first code, or None."""
+    for w in record["wraps"]:
+        if w["kind"] == "delegate":
+            if w["id"] != hx(keccak(b"vana.drk.delegate.v1" + unhex(w["pub"]))):
+                return "WRAP_ID_MISMATCH"
+        elif w["kind"] == "delegate-hybrid":
+            if w["id"] != hx(keccak(HYBRID_ID_PREFIX + unhex(w["pub"]) + unhex(w["kemPub"]))):
+                return "WRAP_ID_MISMATCH"
+    ids = [w["id"] for w in record["wraps"]]
+    if len(ids) != len(set(ids)):
+        return "DUPLICATE_WRAP_ID"
+    hybrid = {w["id"]: w["ctHash"] for w in record["wraps"] if w["kind"] == "delegate-hybrid"}
+    entries = dict(delegate_cts or {})
+    # an entry whose (id, ctHash) pair is already stored is accepted and ignored
+    entries = {k: v for k, v in entries.items() if not (k in hybrid and (k, hybrid[k]) in stored_pairs)}
+    if any(k not in hybrid for k in entries):
+        return "CIPHERTEXT_NOT_ALLOWED"
+    if any(len(v) != 2 * HYBRID_CT_LEN for v in entries.values()):
+        return "CIPHERTEXT_LENGTH"
+    for k, v in entries.items():
+        if v != v.lower() or any(c not in "0123456789abcdef" for c in v) or hx(sha256(bytes.fromhex(v))) != hybrid[k]:
+            return "CIPHERTEXT_MISMATCH"
+    for k, h in hybrid.items():
+        if (k, h) not in stored_pairs and k not in entries:
+            return "CIPHERTEXT_MISSING"
+    return None
+
+
+DELIVERY_V2_FIELDS = ["v", "userPsId", "epoch", "enclaveAddress", "ownerAddress", "drkId", "drk",
+                      "streamRoot", "issuedAt", "capsule"]
+SUBMISSION_V2_FIELDS = ["userPsId", "epoch", "enclaveAddress", "ciphertext", "envelopeVersion", "drkId"]
+
+
+def parse_drk_delivery_v2(text: str, record_drk_id: str) -> bytes:
+    """Item 17 reader checks the reference can compute: strict key set, drkId(drk) == drkId field
+    (BINDING_MISMATCH), then item 25 against the signed record."""
+    obj = json.loads(text)
+    required = [k for k in DELIVERY_V2_FIELDS if k != "capsule"]
+    if set(obj) - set(DELIVERY_V2_FIELDS) or any(k not in obj for k in required) or obj["v"] != 2:
+        raise ValueError("SCHEMA_INVALID")
+    if not obj["drk"].startswith("0x") or len(obj["drkId"]) != 32 or obj["drkId"] != obj["drkId"].lower():
+        raise ValueError("SCHEMA_INVALID")
+    drk = unhex(obj["drk"])
+    if drk_id_of(drk) != obj["drkId"]:
+        raise BindingMismatch("BINDING_MISMATCH")
+    return accept_drk(drk, record_drk_id)
+
+
+def stage3(out, owner, owner20, drk, drk_id, drk_id16):
+    checks = canonical_json_self_checks()
+
+    # item 13: the reference's own canonicalizer reproduces every key_state JCS byte for byte
+    for k in ("8_keyState", "8b_keyStateRealCodeWrap", "s2_4_keyStateV2"):
+        assert canonical_json(out[k]["record"]).decode() == out[k]["jcs"], k
+        assert parse_record_text(out[k]["jcs"]) == out[k]["record"]
+    checks.append("jcs: own canonicalizer == every key_state jcs vector")
+
+    # item 15 / 12: wrap ids of the existing vectors
+    server = out["s2_1_delegateServer"]["wrap"]
+    krs = out["s2_2_delegateHybridKrs"]["wrap"]
+    assert server["id"] == hx(keccak(b"vana.drk.delegate.v1" + unhex(server["pub"])))
+    assert out["7_delegateWrap"]["serverDelegateId"] == server["id"]
+    assert krs["id"] == hx(keccak(HYBRID_ID_PREFIX + unhex(krs["pub"]) + unhex(krs["kemPub"])))
+    assert len(unhex(krs["pub"])) == 65 and len(unhex(krs["kemPub"])) == 1184
+    checks.append("wrap id: delegate id == keccak('vana.drk.delegate.v1'||pub65) (s2_1)")
+    checks.append("wrap id: hybrid id == keccak('vana.drk.delegate-hybrid.v1'||pub65||kemPub1184) (s2_2)")
+
+    # item 19 / 21: hybrid ciphertext length
+    for k in ("s2_2_delegateHybridKrs", "s2_3_releaseResponse"):
+        assert len(unhex(out[k]["ct"])) == HYBRID_CT_LEN == 1257 and out[k]["ctLength"] == 1257
+    checks.append("hybrid ct is exactly 1257 bytes (KRS wrap, release response)")
+
+    # validator tail over the s2_4 PUT body, plus one negative per code
+    body = out["s2_4_keyStateV2"]["putBody"]
+    rec, cts = body["keyState"], body["delegateCiphertexts"]
+    pair = (krs["id"], krs["ctHash"])
+    assert validate_wrap_ids_and_ciphertexts(rec, cts, set()) is None
+    assert validate_wrap_ids_and_ciphertexts(rec, {}, {pair}) is None          # stored, map empty
+    assert validate_wrap_ids_and_ciphertexts(rec, cts, {pair}) is None         # retried PUT
+    rec3 = {**rec, "wraps": rec["wraps"] + [server]}                           # plus a server wrap
+    assert validate_wrap_ids_and_ciphertexts(rec3, cts, set()) is None
+    bad_server = {**server, "id": "00" * 32}
+    assert validate_wrap_ids_and_ciphertexts({**rec, "wraps": rec["wraps"] + [bad_server]}, cts, set()) == "WRAP_ID_MISMATCH"
+    bad_krs = {**krs, "kemPub": hx(mlkem_keygen(bytes(64))[0])}
+    assert validate_wrap_ids_and_ciphertexts({**rec, "wraps": [rec["wraps"][0], bad_krs]}, cts, set()) == "WRAP_ID_MISMATCH"
+    assert validate_wrap_ids_and_ciphertexts({**rec, "wraps": rec["wraps"] + [krs]}, cts, set()) == "DUPLICATE_WRAP_ID"
+    ct = cts[krs["id"]]
+    assert validate_wrap_ids_and_ciphertexts(rec, {**cts, server["id"]: ct}, set()) == "CIPHERTEXT_NOT_ALLOWED"
+    short = ct[:-2]  # 1256 bytes; record it under a ctHash that matches so only the length fails
+    rec_short = {**rec, "wraps": [rec["wraps"][0], {**krs, "ctHash": hx(sha256(unhex(short)))}]}
+    assert validate_wrap_ids_and_ciphertexts(rec_short, {krs["id"]: short}, set()) == "CIPHERTEXT_LENGTH"
+    assert validate_wrap_ids_and_ciphertexts(rec, {krs["id"]: ct[:-2] + "00"}, set()) == "CIPHERTEXT_MISMATCH"
+    assert validate_wrap_ids_and_ciphertexts(rec, {krs["id"]: ct.upper()}, set()) == "CIPHERTEXT_MISMATCH"
+    assert validate_wrap_ids_and_ciphertexts(rec, {}, set()) == "CIPHERTEXT_MISSING"
+    checks.append("validator tail: WRAP_ID_MISMATCH, DUPLICATE_WRAP_ID, CIPHERTEXT_NOT_ALLOWED/LENGTH/MISMATCH/MISSING")
+
+    # item 25: key acceptance after every unwrap path the reference has
+    rec_drk_id = rec["drkId"]
+    assert rec_drk_id == drk_id
+    for k in ("s2_1_delegateServer", "s2_2_delegateHybridKrs"):
+        pt = unhex(out[k]["plaintext"])
+        assert pt[40:56] == drk_id16
+        assert accept_drk(pt[56:], rec_drk_id) == drk
+    assert accept_drk(drk, rec_drk_id, held=drk) == drk
+    other = bytes(range(32, 64))
+    forged_pt = DELEGATE_PREFIX + owner20 + drk_id16 + other  # writer's label says the record drkId
+    for args in ((forged_pt[56:], rec_drk_id), (drk, rec_drk_id, other)):
+        try:
+            accept_drk(*args)
+            raise AssertionError("accept_drk accepted a mislabelled or replacement key")
+        except BindingMismatch:
+            pass
+    checks.append("item 25: drkId(drk) == signed record drkId; mislabelled key and replacement refused")
+
+    # item 17: DrkDelivery v2 and its sealed-secret submission. The reference has no inputs for
+    # userPsId, epoch, enclaveAddress or issuedAt, and the ciphertext is randomized ECIES, so only
+    # the field sets and order, envelopeVersion and drkId are emitted.
+    probe = {"v": 2, "userPsId": "u", "epoch": 1, "enclaveAddress": "0x" + "00" * 20,
+             "ownerAddress": owner, "drkId": drk_id, "drk": "0x" + hx(drk), "streamRoot": rec["streamRoot"],
+             "issuedAt": "2026-12-02T10:00:00Z"}
+    assert list(probe) == DELIVERY_V2_FIELDS[:-1]
+    assert parse_drk_delivery_v2(json.dumps(probe, separators=(",", ":")), rec_drk_id) == drk
+    for bad, code in (({**probe, "drk": "0x" + hx(other)}, BindingMismatch),
+                      ({**probe, "extra": 1}, ValueError)):
+        try:
+            parse_drk_delivery_v2(json.dumps(bad), rec_drk_id)
+            raise AssertionError("delivery accepted")
+        except code:
+            pass
+    submission_drk_id = probe["drkId"]
+    assert submission_drk_id == drk_id_of(drk) == rec_drk_id and len(submission_drk_id) == 32
+    checks.append("item 17: delivery drkId == drkId(drk) == key_state drkId; foreign drk and unknown key refused")
+
+    out["s3_drkDeliveryV2"] = {
+        "_scope": "field order and drkId only: no inputs pin userPsId, epoch, enclaveAddress or "
+                  "issuedAt, and the submission ciphertext is randomized ECIES to the enclave key",
+        "plaintextFieldOrder": DELIVERY_V2_FIELDS[:-1] + ["capsule?"],
+        "plaintextSerialization": "JSON.stringify (not JCS)",
+        "v": 2,
+        "ownerAddress": owner,
+        "drkId": drk_id,
+        "drk": "0x" + hx(drk),
+        "streamRoot": rec["streamRoot"],
+        "submission": {
+            "fieldOrder": SUBMISSION_V2_FIELDS,
+            "envelopeVersion": 2,
+            "drkId": drk_id,
+            "drkIdSource": "the delivery's drkId; must equal the drkId of the owner's signed key_state record",
+        },
+    }
+    out["s3_selfChecks"] = checks
+
+
+# --------------------------------------------------------------------------
 def main() -> None:
     with open(INPUTS) as f:
         inp = json.load(f)
@@ -857,6 +1128,10 @@ def main() -> None:
     # ======================================================================
     stage2(out, inp, owner, owner20, owner_priv, drk, drk_id, drk_id16, code_nonce, code_ct,
            domain, ks_types, ks_type_str)
+
+    # Stage 3 (drk-spec 2026-12-14): canonical JSON, wrap-id and ciphertext codes, DrkDelivery v2
+    # submission drkId, key acceptance. Adds keys only; every earlier value is unchanged.
+    stage3(out, owner, owner20, drk, drk_id, drk_id16)
 
     out_path = os.path.join(HERE, "ref-vectors.json")
     with open(out_path, "w") as f:

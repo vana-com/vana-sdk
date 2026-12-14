@@ -477,6 +477,35 @@ describe("wrapToHybrid / unwrapHybrid", () => {
   });
 });
 
+describe("hybrid: the carried DRK must hash to the expected drkId", () => {
+  it("hybridOpen and unwrapHybrid refuse a wrap labelled with the record's drkId that carries another DRK", async () => {
+    const otherDrk = flip(drk, 0);
+    const { wrap, ct } = await wrapToHybrid(undefined, {
+      owner,
+      drkId,
+      drk: otherDrk,
+      pub: bytes(krs.pub),
+      kemPub: bytes(krs.kemPub),
+      label: "krs",
+    });
+    await expect(
+      hybridOpen({
+        privateKey: krsKey,
+        kemSecretKey: krsKem.secretKey,
+        ct,
+        expected: binding,
+      }),
+    ).rejects.toThrow(
+      expect.objectContaining({ name: "WrapError", code: "BINDING_MISMATCH" }),
+    );
+    await expect(
+      unwrapHybrid(krsKey, krsKem.secretKey, wrap, ct, binding),
+    ).rejects.toThrow(
+      expect.objectContaining({ name: "WrapError", code: "BINDING_MISMATCH" }),
+    );
+  });
+});
+
 describe("hybrid-deterministic (test vectors only)", () => {
   it("is not exported from the wraps barrel", () => {
     const names = Object.keys(wrapsIndex);

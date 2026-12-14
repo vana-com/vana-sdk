@@ -121,7 +121,7 @@ async function openError(
 
 describe("ReleaseChallenge (spec 4.7, drk-spec item 16)", () => {
   it("derives the fixture inputs from the KRS and the device keys", () => {
-    expect(fixture.version).toBe(4);
+    expect(fixture.version).toBe(5);
     const krs = privateKeyToAccount(keyHexFromIndex(vector.krsKeyIndex));
     expect(krs.publicKey.slice(2)).toBe(vector.krsPub);
     const krsKem = ml_kem768.keygen(hexToBytes(hex0x(vector.krsKemSeed64)));

@@ -20,6 +20,7 @@ import {
   bytesToHexNoPrefix,
   concatBytes,
   drkIdBytes,
+  drkIdFromDrk,
   hexToBytesNoPrefix,
   ownerBytes,
 } from "./internal";
@@ -112,10 +113,11 @@ export function delegatePlaintext(
 
 /**
  * Checks a decrypted delegate plaintext against the expected owner and drkId
- * and returns the 32-byte DRK.
+ * and returns the 32-byte DRK, after checking that `drkId(drk)` is the
+ * expected drkId.
  *
  * @throws {WrapError} `BINDING_MISMATCH` on a wrong length, prefix, owner or
- *   drkId.
+ *   drkId field, or a DRK that does not hash to the expected drkId.
  */
 export function parseDelegatePlaintext(
   plaintext: Uint8Array,
@@ -151,7 +153,17 @@ export function parseDelegatePlaintext(
       "BINDING_MISMATCH",
     );
   }
-  return new Uint8Array(drk);
+  // The drkId field is only the writer's label: the key it carries must be
+  // the one the label names, or a holder would adopt a key no other holder has.
+  const key = new Uint8Array(drk);
+  if (drkIdFromDrk(key) !== expected.drkId) {
+    key.fill(0);
+    throw new WrapError(
+      "delegate plaintext carries a DRK whose drkId is not the expected one",
+      "BINDING_MISMATCH",
+    );
+  }
+  return key;
 }
 
 /** Result of {@link wrapToDelegate}. */
@@ -208,7 +220,7 @@ export async function wrapToDelegate(
  * @remarks
  * Order (drk-spec item 11): `wrap.id` against `delegateId(wrap.pub)`, then
  * `SHA-256(ct)` against `wrap.ctHash`, then ECIES, then prefix, owner and
- * drkId. The two record checks fail with `INVALID_INPUT`, like any other
+ * drkId field, then `drkId(drk)` against the expected drkId. The two record checks fail with `INVALID_INPUT`, like any other
  * input that does not match its record, before any decryption.
  *
  * @param provider - ECIES provider of the platform.
@@ -220,7 +232,8 @@ export async function wrapToDelegate(
  * @throws {WrapError} `INVALID_INPUT` when the wrap or `ct` is malformed,
  *   the id does not match `pub`, or `SHA-256(ct)` differs from `ctHash`;
  *   `DECRYPT_FAILED` when ECIES fails; `BINDING_MISMATCH` when the plaintext
- *   names another owner or key.
+ *   names another owner or key, or carries a DRK whose drkId is not the
+ *   expected one.
  */
 export async function unwrapDelegate(
   provider: ECIESProvider,

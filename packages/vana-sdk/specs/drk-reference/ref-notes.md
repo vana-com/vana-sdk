@@ -10,11 +10,6 @@ taken is stated; items marked **FLAG** are the ones the spec should pin down exp
 
 ## General encoding
 
-1. **Hex case and prefix.** All hex is lowercase without `0x`, except Ethereum addresses and
-   ECDSA signatures (lowercase with `0x`), per 4.1. Applied to: drkId, scopeKey, nonces, `ct`,
-   `pub`, delegate `id`, keyStateHash, digests. **FLAG**: 4.9 says DrkDelivery `drk` is
-   "0x-prefixed hex", so JSON transport fields and `key_state` wrap fields follow different
-   conventions; 4.4/4.5 never state whether wrap `nonce`/`ct`/`pub`/`id` carry `0x`. Taken: no `0x`.
 2. **Address case.** `owner` is lowercased with `0x` everywhere it appears as a string (AAD,
    code-salt preimage, `key_state.owner`, EIP-712 message). `verifyingContract` is used as given
    in the inputs (checksummed); ABI encoding is case-insensitive so it does not affect the digest.
@@ -34,10 +29,8 @@ taken is stated; items marked **FLAG** are the ones the spec should pin down exp
    `hkdf(sha256, ikm, salt, info, 32)` in derive.ts, with a 32-byte IKM. Observation, not a
    choice: nothing but IKM length separates DRK scope keys from legacy 65-byte-signature scope
    keys; the frame does the routing.
-7. **Frame flags byte**: bit 0 = 0 for OpenPGP, 1 for STREAM; **all other bits zero**. The spec
-   does not say what the other seven bits hold or whether readers must reject non-zero ones.
-8. Frame trailing bytes: three `0x00`. drkId inside the frame is the **16 raw bytes**, not hex.
-9. The framed object is `frame || inner` with the inner ciphertext byte-for-byte unchanged, no
+7. Frame trailing bytes: three `0x00`. drkId inside the frame is the **16 raw bytes**, not hex.
+8. The framed object is `frame || inner` with the inner ciphertext byte-for-byte unchanged, no
    length field. `frameInnerSample` starts with `0xc3` (OpenPGP new-format SKESK tag, top bit set)
    so it also demonstrates the "never mistaken for a packet" property.
 
@@ -51,44 +44,19 @@ taken is stated; items marked **FLAG** are the ones the spec should pin down exp
 
 11. **Crockford base32 alphabet**: `0123456789ABCDEFGHJKMNPQRSTVWXYZ` (no I, L, O, U), displayed
     uppercase, **no check symbol**.
-12. **Bit packing / padding (FLAG)**: 128 bits are consumed MSB-first in 5-bit groups (RFC 4648
-    style); 128 is not a multiple of 5, so the last symbol carries 3 data bits plus **2 zero
-    padding bits at the low end** (26 symbols, no `=`). Decoding drops those 2 bits. The spec
-    says "26 characters" but not the bit order or where the padding goes; an implementation that
-    packs LSB-first or left-pads produces a different string for the same bytes.
-13. **Grouping (FLAG)**: "groups of four" cannot tile 26 characters. Taken: six groups of four
-    from the left plus a trailing group of two, `-` separated: `1WF2-TF2B-B9MQ-H1WP-MPTC-7MQ1-Y0`.
-    Alternatives the spec would also permit: short group first, or groups of 5/6/13. The display
-    form never enters any hash, so this only affects UX and the decoder's stripping rule, but the
-    spec should state it (or pick 15 or 20 code bytes so groups tile evenly).
-14. Argon2id password = the **16 decoded bytes** (spec is explicit). Salt =
+12. Argon2id password = the **16 decoded bytes** (spec is explicit). Salt =
     `SHA-256("vana-drk-code/v1|" + owner + "|" + drkId)[:16]` with the same owner/drkId
     encodings as the AAD.
-15. **Argon2 version (FLAG)**: 0x13 (argon2 v1.3). noble's `argon2id` defaults to 0x13 too, but
-    the spec does not name the version; 0x10 gives a different KEK. Memory 32 MiB = 32768 KiB,
-    t = 3, p = 1, out = 32, no secret, no associated data. Cross-checked between argon2-cffi
-    (reference C) and OpenSSL via `cryptography`; both agree.
-16. AES-256-GCM output stored as a single `ct` = ciphertext || 16-byte tag (4.1). 12-byte nonce,
+13. AES-256-GCM output stored as a single `ct` = ciphertext || 16-byte tag (4.1). 12-byte nonce,
     12-byte `nonce` field hex without `0x`.
 
 ## 4.4 legacy-v1 (capsule)
 
-17. Signature = EIP-191 `personal_sign` of `"vana-master-key-v1"` (prefix
-    `"\x19Ethereum Signed Message:\n18"`), RFC 6979 deterministic, low-s, serialised as
-    `r(32) || s(32) || v(1)` with **v in {27, 28}** (the 65 bytes the SDK's `deriveMasterKey`
-    takes). **FLAG**: the spec says "the one v1 signature" but does not say whether v is
-    normalised to 27/28 (vs 0/1) or s to low-s before encapsulation. Wallets differ (that is why
-    stream-sync normalises). Since the capsule bytes are also the legacy scope-key IKM, the spec
-    should say "exactly the bytes that were used as the master key, un-normalised" or mandate a
-    normalisation and state that it must match what the legacy scope keys were derived from.
 18. Capsule key: `HKDF(drk, salt "vana", info "capsule:legacy-v1", 32)`. Plaintext = the raw
     65 signature bytes (not a hex string).
 
 ## 4.4 delegate
 
-19. delegateId preimage prefix is `vana.drk.delegate.v1` with **dots**, while the plaintext prefix
-    is `vana-drk-delegate/v1` with dashes and a slash. Both followed literally. **FLAG**: easy to
-    mistype; worth a note in the spec that the difference is intentional.
 20. pubkey65 = `0x04 || X || Y`, uncompressed; delegateId = keccak256 of prefix || pubkey65,
     32 bytes, stored as lowercase hex without `0x` in the wrap `id`, and as `bytes32` in
     ReleaseChallenge.
@@ -117,9 +85,6 @@ verifyingContract)` in that order, **no `salt` field**. chainId 14800 as uint256
 28. `KeyState(address owner,uint64 rootVer,bytes32 keyStateHash)`: owner left-padded to 32
     bytes, rootVer as 32-byte big-endian, keyStateHash raw 32 bytes. Digest =
     keccak256(`0x19 0x01` || domainSeparator || hashStruct). Verified by hand against eth-account.
-29. Signature serialisation: `r || s || v`, v in {27, 28}, `0x` hex (same as the EIP-191 one);
-    RFC 6979 deterministic, low-s. The spec does not say whether the gateway accepts v in {0, 1};
-    the vector uses 27/28.
 
 ## 4.7 ReleaseChallenge
 
@@ -127,11 +92,7 @@ verifyingContract)` in that order, **no `salt` field**. chainId 14800 as uint256
     encoding (standard EIP-712 for fixed `bytesN`); a reader who treats it as a left-padded
     uint128 gets a different digest.
 31. `bytes ephemeralPub` is dynamic, so the encoded field is keccak256(ephemeralPub).
-32. **ephemeralPub format (FLAG)**: taken as the 65-byte uncompressed key with `0x04`, by analogy
-    with the delegate `pub` field; the spec never states compressed vs uncompressed vs 64-byte
-    for this field, and ECIES to it (4.7) accepts either, so a wallet-side encoder and the KRS
-    could disagree on the signed bytes.
-33. `exp` is uint64 seconds; `rootVer` uint64 = 1; `delegateId` = the KRS delegateId (bytes32).
+32. `exp` is uint64 seconds; `rootVer` uint64 = 1; `delegateId` = the KRS delegateId (bytes32).
 
 ## Observations that are not choices but worth a line in the spec
 
@@ -197,25 +158,14 @@ implementation would fail both checks.
     `serverLabel` ("Test server"); `ct` is the Stage 1 ECIES wire unchanged (same ephemeral key and
     IV), `ctHash = SHA-256(wire bytes)`, not of the hex string.
 45. **ctHash** is SHA-256 over the raw ct bytes (both kinds), lowercase hex without 0x.
-46. **key_state v2** keeps `"v": 1` (the record version; "version 2" is the fixture file version of
-    item 23, not the record's `v`, which 4.6 requires to be 1). wraps order is code then hybrid, as
-    instructed; JCS sorts object keys but never array elements, so wrap order changes the hash.
-    The spec does not say whether wraps[] order is significant or should be canonicalised (FLAG).
-47. **PUT body**: emitted as `{keyState, signature, delegateCiphertexts}` with the map keyed by the
+46. **PUT body**: emitted as `{keyState, signature, delegateCiphertexts}` with the map keyed by the
     hybrid id (unprefixed) to the 1257-byte ct as unprefixed hex (item 21). Not hashed by anyone.
-48. **Encapsulation key check** is done by kyber-py inside encaps (type + modulus check). The holder
+47. **Encapsulation key check** is done by kyber-py inside encaps (type + modulus check). The holder
     point (pub65) is validated by parsing it as a curve point before ECDH; the ephemeral E is
     validated on unwrap.
 
 ## Observations / spec defects
 
-- **Stale headline table in drk-spec.md**: "KRS delegateId `d038…`" is the plain-delegate id of the
-  KRS secp256k1 key alone and "ReleaseChallenge EIP-712 digest `1ba18cc7…`" is the withdrawn
-  single-key type; both still match the Stage 1 vectors but neither is a live value after items 16
-  and 19. The KRS id is now the hybrid id and the challenge digest is the two-key one.
-- Item 11 lists `role` as `server` or `enclave` and says the record holds ctHash, but the
-  enclave never receives a ct to check (4.5); an enclave delegate wrap's ctHash commits to a ct
-  that nobody verifies. Not a vector issue.
 - The fixed zero GCM nonce is safe only because kek binds E and kemCt; each wrap in the fixtures
   now has its own ephemeral key and its own encapsulation seed (choice 41).
 - Negative checks run: wrong AAD id and a flipped kemCt bit both fail at the GCM tag (ML-KEM
@@ -259,40 +209,84 @@ changes the previous ref-vectors.json was reproduced byte for byte before item 1
 
 ## Choices the text did not settle
 
-51. **deviceKeysId as bytes32**: the raw 32-byte keccak256 output is the field value and is placed
-    in the struct encoding as the 32-byte word itself (bytes32 is not hashed again). Item 16 says
-    "the same 32 bytes" and "`0x`-hex in the message", which this reading follows; it does not
-    say "encoded as the bytes32 word, not re-hashed", which is the one slip a port could make
-    when it migrates from the old `bytes` fields (which were keccak'd).
 52. **Domain string** `vana.drk.delegate-hybrid.v1`: ASCII, 27 bytes, no NUL terminator, no length
     prefix and no separator before the key bytes, the same prefix as the item 19 wrap id (dots and
     hyphen, unlike the `vana-drk-hybrid/v1` HKDF label). Keys: ephemeralPub65 = `04 || X || Y`,
     ephemeralKemPub1184 = raw FIPS 203 encapsulation key, both raw bytes (not hex), in that order.
-53. **Same value as the release response id**: yes, by item 16's text; ref.py recomputes
-    deviceKeysId inline from the prefix and asserts it equals the item 22 `id` of
-    `s2_3_releaseResponse`. In the message it is `0x` + lowercase hex; in the response AAD the same
-    bytes are unprefixed lowercase hex. **FLAG**: the commitment reuses the wrap-id domain, so a
-    device key pair's deviceKeysId is by construction a valid delegate-hybrid holder id. That is
-    what makes it equal to the response id, but the spec does not say the reuse is intentional
-    rather than a missing separate label (e.g. `vana.drk.device-keys.v1`).
-54. **Message field order** is the type-string order, deviceKeysId last; `delegateId` remains the
+53. **Message field order** is the type-string order, deviceKeysId last; `delegateId` remains the
     KRS hybrid id (choice 43). Hex case inside the message never reaches the digest.
-55. **Release request body (FLAG, not emitted)**: item 16 says the body carries `ephemeralPub` and
-    `ephemeralKemPub` (`0x`-hex) "beside the struct fields and the signature" and not
-    `deviceKeysId`, but does not name the signature property, say whether the struct fields are
-    flat or nested, or whether `exp`/`rootVer` are JSON numbers or strings (uint64 exceeds 2^53).
-    No body vector is produced. Also unstated: whether the verifier must reject a compressed or
-    non-`04` ephemeralPub before recomputing (taken: yes, uncompressed only, as item 16 says
-    "65-byte uncompressed").
-56. **Negative check run**: replacing ephemeralKemPub by the key from an all-zero seed changes
+54. **Negative check run**: replacing ephemeralKemPub by the key from an all-zero seed changes
     deviceKeysId and so hashStruct (ref.py asserts it), the property item 16 relies on.
 
-## Observations
+# Spec revision of 2026-12-14 (items 12, 13, 15, 17, 21, 23, 25)
 
-- **Stale headline value in drk-spec.md**: the row "ReleaseChallenge EIP-712 digest (two ephemeral
-  keys) `31967e92...`" is the digest of the withdrawn two-`bytes` type (it is the old
-  `s2_5_releaseChallengeV2.eip712.digest`). Under the item 16 type the digest is
-  `b2ef9513a7b8c42978e99865151d45381f4b99c8c32bb2579bafacc3a3756b75`. The fixture-table line
-  for `drk-v1.protocol.json` still reads "two-key ReleaseChallenge digest".
-- README.md in this directory still describes the Hardhat keys (withdrawn by item 24) and tells
-  the reader to create `.venv` inside the repo.
+Read items 12, 13, 15, 17, 19, 21, 23 and 25. New output keys `s3_drkDeliveryV2` and
+`s3_selfChecks`; every earlier leaf of ref-vectors.json is byte-identical (key-path diff against
+the previous file: 0 removed, 0 changed, 37 added leaves, all under the two new keys), which
+agrees with item 23 ("no vector changed").
+
+Removed as settled by the spec text: choices 1 and 29 (items 1, 14: hex/`0x` and signature
+conventions), 7 (item 4: flag bits 1 to 7 must be zero), 12 and 13 (item 9: bit packing and
+grouping), 15 (item 10: Argon2 0x13), 17 (item 6: capsule = raw r||s||v, v in {27, 28}), 19
+(item 11: prefixes differ on purpose), 32 and 55 (item 16: ephemeralPub 65-byte `04`, flat
+request body, numbers, verifier refuses a bad key first), 46 (item 12: wraps[] order is signed
+but meaningless), 51 and 53 (item 16: bytes32 word not re-hashed; reuse of the hybrid id domain
+deliberate), and the observations on the stale headline rows, the unchecked enclave ctHash
+(item 11 now says so) and the README.
+
+## What ref.py now checks
+
+- **Canonical JSON (item 13)** is ref.py's own encoder, not the `jcs` package (which accepts an
+  own `__proto__`): keys ordered by UTF-16 code units (`{"10":2,"9":1,"a":3}`; U+1F600 before
+  U+FFFF), text built member by member, refuses `__proto__` at any depth, floats, integers
+  beyond 2^53 - 1 and non-plain values. It reproduces all three key_state `jcs` vectors.
+  `__proto__` in record text (item 12) is checked on the decoded key, so `"__pro\u0074o__"`
+  is refused as well.
+- **WRAP_ID_MISMATCH (items 12, 15)** for the server delegate (`s2_1`) and the KRS hybrid wrap
+  (`s2_2`), and **item 21** codes over the `s2_4` PUT body with one negative each, in the item 15
+  order WRAP_ID_MISMATCH, DUPLICATE_WRAP_ID, NOT_ALLOWED, LENGTH, MISMATCH, MISSING. The schema
+  and 4.6 codes before WRAP_ID_MISMATCH are not modelled.
+- **1257-byte hybrid ct** for the KRS wrap and the release response.
+- **Item 25**: drkId(drk) of every unwrapped plaintext equals the signed record's drkId; a
+  delegate plaintext whose drkId label is the record's but whose key is another is refused, and
+  so is replacing a held DRK.
+- **Item 17**: a DrkDelivery v2 plaintext built from the vector DRK has drkId(drk) == its drkId
+  == the key_state drkId; a foreign `drk` gives BINDING_MISMATCH, an unknown key is refused.
+
+## Choices the text did not settle
+
+57. **Sealed-secret submission shape (item 17)**: emitted as the field order
+    `userPsId, epoch, enclaveAddress, ciphertext, envelopeVersion, drkId`, `envelopeVersion` the
+    JSON number 2, `drkId` = `edef8e05fe21929a19b6476e76d4be60` (the delivery's, equal to the
+    key_state record's). No ciphertext (randomized ECIES) and no values for userPsId, epoch,
+    enclaveAddress or issuedAt: neither input file has them, and the spec gives no type for
+    `userPsId` or `epoch` (string or number?) nor the encoding of `ciphertext` (hex with or
+    without `0x`, base64?). **FLAG**: item 17 pins the plaintext's serialization (JSON.stringify,
+    property order) but not the submission's; if the gateway hashes or signs the body, order and
+    encoding matter. Also unstated: is `drkId` refused, ignored or required on an
+    `envelopeVersion: 1` submission?
+58. **Item 13 numbers**: a JSON value `1.0` is the integer 1 in ECMAScript but a float in Python;
+    ref.py refuses every Python float. A port whose parser keeps `1.0` distinct must decide
+    whether "non-integer numbers are rejected" means the value or the text. Negative integers and
+    `-0` are not mentioned ("safe integers" admits negatives; no field uses them).
+59. **`__proto__` detection (items 12, 13)**: item 12 says "JSON text has a `__proto__`
+    member", item 13 says "own `__proto__` member" of the value. Taken: the decoded key, so the
+    escaped spelling is caught. A raw text scan for the literal `"__proto__"` would miss it.
+    **FLAG**: say "member whose decoded name is `__proto__`".
+60. **Item 21, stored pair with a bad entry**: "an entry whose pair is already stored is accepted
+    and ignored". Taken: the pair is the record wrap's `(id, ctHash)`, and when it is stored the
+    entry is dropped before any ciphertext code runs, even if the entry's ct is the wrong length
+    or does not hash to ctHash. The text could also mean the entry must match the stored pair
+    before it is ignored. **FLAG**.
+61. **Item 21, LENGTH vs MISMATCH**: LENGTH is measured in hex characters (2514), so an odd-length
+    or short string is LENGTH and a 2514-character string with uppercase or non-hex characters is
+    MISMATCH. Followed literally; a port that decodes first and measures bytes would report a
+    non-hex value differently.
+62. **WRAP_ID_MISMATCH for a malformed key (items 12, 15)**: is a `pub` that is 65 bytes with
+    `04` but not on the curve a schema failure or a WRAP_ID_MISMATCH? The id is computable either
+    way, so it would pass the id check. ref.py does not decide; the strict schema is not modelled.
+63. **Item 25, replacement refusal**: no error code is named for "never replaces a DRK it already
+    holds with a different one" (BINDING_MISMATCH is named only for the SDK's drkId check), and
+    the rule says nothing about a holder whose held DRK equals the carried one but whose signed
+    record has a different drkId (cannot happen while the DRK cannot rotate, but `DRK_ID_CHANGED`
+    is the only guard).

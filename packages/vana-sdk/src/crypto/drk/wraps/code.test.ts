@@ -160,6 +160,15 @@ describe("wrapToCode / unwrapCode (spec 4.4 factor:code)", () => {
     ).rejects.toThrow(expect.objectContaining({ code: "DECRYPT_FAILED" }));
   }, 60_000);
 
+  it("refuses a wrap labelled with the record's drkId that carries another DRK", async () => {
+    const otherDrk = new Uint8Array(drk);
+    otherDrk[0] ^= 0x01;
+    const wrap = await wrapToCode({ owner, drkId, drk: otherDrk, code16 });
+    await expect(unwrapCode(wrap, code16, binding)).rejects.toThrow(
+      expect.objectContaining({ name: "WrapError", code: "BINDING_MISMATCH" }),
+    );
+  }, 60_000);
+
   it("rejects malformed inputs before running Argon2", async () => {
     await expect(
       wrapToCode({

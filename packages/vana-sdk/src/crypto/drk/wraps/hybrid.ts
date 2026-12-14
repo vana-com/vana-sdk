@@ -303,15 +303,16 @@ export interface HybridOpenParams {
  * Derives `pub` from `privateKey` and `kemPub` from `kemSecretKey`, computes
  * the id over them (checking `id` when given), parses `E` (must start with
  * `04` and be a valid point), decapsulates (never fails on a wrong
- * ciphertext), derives `kek`, opens the GCM box and checks prefix, owner and
- * drkId. Used by the KRS on its wrap and by a device on a release response.
+ * ciphertext), derives `kek`, opens the GCM box and checks prefix, owner,
+ * drkId field and `drkId(drk)`. Used by the KRS on its wrap and by a device on a release response.
  * Does not check `ctHash`; {@link unwrapHybrid} does that against a record.
  *
  * @returns The 32-byte DRK.
  * @throws {WrapError} `INVALID_INPUT` on a malformed key or ciphertext, an
  *   invalid `E`, or an id mismatch; `DECRYPT_FAILED` when the GCM tag does not
  *   verify (wrong key, altered `E`, `kemCt` or box, or another owner/drkId);
- *   `BINDING_MISMATCH` when the plaintext names another owner or key.
+ *   `BINDING_MISMATCH` when the plaintext names another owner or key, or
+ *   carries a DRK whose drkId is not the expected one.
  */
 export async function hybridOpen(
   params: HybridOpenParams,

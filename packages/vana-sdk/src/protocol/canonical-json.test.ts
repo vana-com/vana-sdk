@@ -20,6 +20,36 @@ describe("canonicalJson (RFC 8785 subset)", () => {
     expect(text).toBe('{"Z":3,"a":4,"\u{1D11E}":1,"ﬁ":2}');
   });
 
+  it("sorts integer-like keys as strings, not in array-index order", () => {
+    expect(canonicalJson({ "9": 1, "10": 2, a: 3 })).toBe(
+      '{"10":2,"9":1,"a":3}',
+    );
+    expect(canonicalJson({ a: 1, "1": 2 })).toBe('{"1":2,"a":1}');
+    expect(canonicalJson({ x: { "2": true, "10": false, "": null } })).toBe(
+      '{"x":{"":null,"10":false,"2":true}}',
+    );
+  });
+
+  it("rejects an own __proto__ member instead of dropping it", () => {
+    const parsed = JSON.parse('{"a":2,"__proto__":1}') as unknown;
+    expect(() => canonicalJson(parsed)).toThrow(CanonicalJsonError);
+    try {
+      canonicalJson({ outer: [JSON.parse('{"__proto__":{"x":1}}')] });
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(CanonicalJsonError);
+      expect((error as CanonicalJsonError).code).toBe("CANONICAL_JSON_INVALID");
+      expect((error as CanonicalJsonError).path).toBe("$.outer[0].__proto__");
+    }
+    // A null-prototype object with a __proto__ data property is refused too.
+    const bare = Object.create(null) as Record<string, number>;
+    Object.defineProperty(bare, "__proto__", {
+      value: 1,
+      enumerable: true,
+    });
+    expect(() => canonicalJson(bare)).toThrow(CanonicalJsonError);
+  });
+
   it("keeps array order and escapes strings as JSON.stringify does", () => {
     expect(canonicalJson(["b", "a", "\n", "\u0001", "é"])).toBe(
       '["b","a","\\n","\\u0001","é"]',

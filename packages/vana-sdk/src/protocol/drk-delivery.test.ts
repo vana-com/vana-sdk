@@ -11,6 +11,7 @@ import {
   DRK_DELIVERY_VERSION,
   DRK_SEALED_ENVELOPE_VERSION,
   buildDrkDelivery,
+  buildDrkSealedSecretSubmission,
   encryptDrkDelivery,
   parseDrkDelivery,
   type DrkDelivery,
@@ -146,14 +147,33 @@ describe("DrkDelivery (spec 4.9 Enclave)", () => {
     expect(text).toBe(JSON.stringify(delivery));
     expect(parseDrkDelivery(JSON.parse(text))).toEqual(delivery);
 
-    const submission: DrkSealedSecretSubmission = {
+    const submission: DrkSealedSecretSubmission =
+      buildDrkSealedSecretSubmission(delivery, ciphertext);
+    expect(submission).toEqual({
       userPsId: delivery.userPsId,
       epoch: delivery.epoch,
       enclaveAddress: delivery.enclaveAddress,
       ciphertext,
       envelopeVersion: DRK_SEALED_ENVELOPE_VERSION,
-    };
-    expect(submission.envelopeVersion).toBe(2);
+      drkId: delivery.drkId,
+    });
+  });
+
+  it("builds the fixture submission with envelopeVersion 2 and the delivery's drkId", () => {
+    const delivery = parseDrkDelivery(vector.plaintext);
+    const ciphertext = vector.submission.ciphertext as Hex;
+    expect(buildDrkSealedSecretSubmission(delivery, ciphertext)).toEqual(
+      vector.submission,
+    );
+    expect(Object.keys(vector.submission)).toEqual([
+      "userPsId",
+      "epoch",
+      "enclaveAddress",
+      "ciphertext",
+      "envelopeVersion",
+      "drkId",
+    ]);
+    expect(vector.submission.drkId).toBe(fixture.drkId.drkId);
   });
 
   it("refuses a public key that does not match the enclave address", async () => {
@@ -184,6 +204,30 @@ describe("DrkDelivery (spec 4.9 Enclave)", () => {
       );
     },
   );
+
+  it("refuses a delivery whose drk does not hash to its declared drkId", () => {
+    const otherDrk = new Uint8Array(drk);
+    otherDrk[0] ^= 0x01;
+    const mismatched = {
+      ...vector.plaintext,
+      drk: `0x${Buffer.from(otherDrk).toString("hex")}`,
+    };
+    expect(() => parseDrkDelivery(mismatched)).toThrow(
+      expect.objectContaining({ name: "WrapError", code: "BINDING_MISMATCH" }),
+    );
+  });
+
+  it("refuses unknown keys like every other protocol schema", () => {
+    expect(() => parseDrkDelivery({ ...vector.plaintext, extra: 1 })).toThrow(
+      ZodError,
+    );
+    expect(() =>
+      parseDrkDelivery({
+        ...vector.plaintext,
+        capsule: { nonce: capsule.nonce, ct: capsule.ct, extra: 1 },
+      }),
+    ).toThrow(ZodError);
+  });
 
   it("validates the plaintext shape", () => {
     expect(parseDrkDelivery(vector.plaintext)).toEqual(vector.plaintext);

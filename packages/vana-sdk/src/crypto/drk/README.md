@@ -20,4 +20,12 @@ migration" (Google Doc linked from the plan); section numbers below refer to it.
   shared fixed inputs; `drk.vector.test.ts` asserts every value. Other runtimes
   copy the file verbatim. Bump `version` when an existing vector changes.
 
-Wraps, key_state, KRS release and `DrkDelivery` (spec 4.4 to 4.9) live elsewhere.
+- `wraps/`: the four wrap kinds of spec 4.4 (`delegate.ts`, `hybrid.ts`,
+  `code.ts`, `capsule.ts`), their strict record schemas (`types.ts`), the
+  common AAD and `ctHash`. Every unwrap checks `drkId(drk)` against the
+  expected drkId (`BINDING_MISMATCH`); `fixtures/drk-v1.wraps.json` holds
+  their vectors.
+
+The key_state record and PUT validator, the KRS release and `DrkDelivery`
+(spec 4.5 to 4.9) are in `src/protocol/` (`key-state.ts`, `key-release.ts`,
+`drk-delivery.ts`, `canonical-json.ts`), with `fixtures/drk-v1.protocol.json`.

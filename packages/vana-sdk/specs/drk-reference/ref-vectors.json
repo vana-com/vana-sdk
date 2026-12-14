@@ -472,5 +472,52 @@
       "s": "0x6ecd6038ba0cd71dc84351daea840a2d79720ec7ed7405ec327f05f1cdc9188b",
       "v": 27
     }
-  }
+  },
+  "s3_drkDeliveryV2": {
+    "_scope": "field order and drkId only: no inputs pin userPsId, epoch, enclaveAddress or issuedAt, and the submission ciphertext is randomized ECIES to the enclave key",
+    "plaintextFieldOrder": [
+      "v",
+      "userPsId",
+      "epoch",
+      "enclaveAddress",
+      "ownerAddress",
+      "drkId",
+      "drk",
+      "streamRoot",
+      "issuedAt",
+      "capsule?"
+    ],
+    "plaintextSerialization": "JSON.stringify (not JCS)",
+    "v": 2,
+    "ownerAddress": "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
+    "drkId": "edef8e05fe21929a19b6476e76d4be60",
+    "drk": "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "streamRoot": "drk",
+    "submission": {
+      "fieldOrder": [
+        "userPsId",
+        "epoch",
+        "enclaveAddress",
+        "ciphertext",
+        "envelopeVersion",
+        "drkId"
+      ],
+      "envelopeVersion": 2,
+      "drkId": "edef8e05fe21929a19b6476e76d4be60",
+      "drkIdSource": "the delivery's drkId; must equal the drkId of the owner's signed key_state record"
+    }
+  },
+  "s3_selfChecks": [
+    "jcs: '10' < '9' < 'a' (UTF-16 code units)",
+    "jcs: U+1F600 < U+FFFF (code units, not code points)",
+    "jcs: own __proto__ refused at any depth (also escaped spelling, in record text)",
+    "jcs: non-integer, unsafe integer and non-plain values refused",
+    "jcs: own canonicalizer == every key_state jcs vector",
+    "wrap id: delegate id == keccak('vana.drk.delegate.v1'||pub65) (s2_1)",
+    "wrap id: hybrid id == keccak('vana.drk.delegate-hybrid.v1'||pub65||kemPub1184) (s2_2)",
+    "hybrid ct is exactly 1257 bytes (KRS wrap, release response)",
+    "validator tail: WRAP_ID_MISMATCH, DUPLICATE_WRAP_ID, CIPHERTEXT_NOT_ALLOWED/LENGTH/MISMATCH/MISSING",
+    "item 25: drkId(drk) == signed record drkId; mislabelled key and replacement refused",
+    "item 17: delivery drkId == drkId(drk) == key_state drkId; foreign drk and unknown key refused"
+  ]
 }

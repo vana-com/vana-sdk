@@ -14,11 +14,12 @@ and an independent Python implementation written from the spec text alone
 | -------------------------------------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `src/crypto/drk/fixtures/drk-v1.core.json`               | 4.2, 4.3                | drkId, scope key, frames, sniff and rejection cases, keyring selection cases                                                                                                                                                                                                                               |
 | `src/crypto/drk/fixtures/drk-v1.wraps.json` (version 3)  | 4.4                     | AAD strings, recovery code encoding and normalization, Argon2id KEK, code wrap, capsule, the server delegate wrap with its ctHash and ECIES ct, the KRS delegate-hybrid wrap with every intermediate (seeds, kemPub, kemCt, ss1, ss2, kek, ct), and the release response ct to the device's ephemeral keys |
-| `src/protocol/fixtures/drk-v1.protocol.json` (version 4) | 4.1, 4.5, 4.6, 4.7, 4.9 | key_state (code wrap plus KRS hybrid wrap) JCS, hash, EIP-712 digest and signature; the PUT body with `delegateCiphertexts`; ReleaseChallenge (deviceKeysId) digest and signature; the release response; DrkDelivery v2 plaintext                                                                          |
+| `src/protocol/fixtures/drk-v1.protocol.json` (version 5) | 4.1, 4.5, 4.6, 4.7, 4.9 | key_state (code wrap plus KRS hybrid wrap) JCS, hash, EIP-712 digest and signature; the PUT body with `delegateCiphertexts`; ReleaseChallenge (deviceKeysId) digest and signature; the release response; DrkDelivery v2 plaintext and its sealed-secret submission (with `drkId`)                          |
 
 All three are computed from one set of fixed inputs (owner key, DRK, code,
-nonces, holder keys, chain id, verifying contract). The private keys are the
-public Hardhat developer keys; nothing in the fixtures is secret. Change a
+nonces, holder keys, chain id, verifying contract). Every private key is a
+small integer used as a 32-byte scalar (item 24); nothing in the fixtures is
+secret. Change a
 vector only together with the spec, and bump `version` in the file.
 
 ## Pinned encodings
@@ -88,18 +89,29 @@ Each line is now normative.
     `role` (`server` or `enclave`; `krs` is not a delegate role), `label`,
     `pub`, `ctHash`. The holder checks `wrap.id` against `delegateId(wrap.pub)`
     and `SHA-256(ct)` against `ctHash` before decrypting, then the prefix,
-    owner and drkId.
+    owner and drkId fields, then that `drkId(drk)` of the carried key equals
+    the expected drkId (item 25).
 12. **Wrap JSON.** Exact fields per kind, unknown keys rejected; `label` may be
     empty; one `factor:code` wrap with id `code`; at most one `legacy-v1`.
     The order of `wraps[]` is part of the signed bytes (JCS sorts object keys,
     never array elements) but carries no meaning: the validator matches wraps
     by `id`, never by position, and a reader must not depend on order. The
     fixtures write the code wrap first, then the KRS wrap, then any others.
+    A record with a member whose decoded name is `__proto__` at any depth
+    (so an escaped spelling in the text counts) is
+    rejected (`SCHEMA_INVALID`): `JSON.parse` creates it as an own member that
+    a strict schema does not see and object spread drops, so it would
+    otherwise hash and verify like the record without it. A delegate wrap's
+    `id` must equal `delegateId(pub)` and a delegate-hybrid wrap's `id` must
+    equal `hybridDelegateId(pub, kemPub)` (`WRAP_ID_MISMATCH`, item 15).
 13. **Canonical JSON.** RFC 8785. For the value space used here (objects,
-    arrays, strings, safe integers, booleans, null) that is recursively
-    key-sorted `JSON.stringify` with no whitespace, keys ordered by UTF-16 code
-    units. Non-integer numbers, `undefined` and non-plain objects (Date,
-    typed arrays, Map) are rejected. `v` and `rootVer` are JSON numbers;
+    arrays, strings, safe integers, booleans, null) that is ECMAScript string
+    and integer serialization with no whitespace and every object's members
+    ordered by key in UTF-16 code units. The text is built member by member,
+    never by re-inserting sorted keys into an object, so integer-like keys
+    sort as strings (`{"10":2,"9":1}`, not `{"9":1,"10":2}`). Non-integer
+    numbers, `undefined`, non-plain objects (Date, typed arrays, Map) and an
+    own `__proto__` member are rejected. `v` and `rootVer` are JSON numbers;
     `createdAt` is an RFC 3339 timestamp with a `Z` suffix (no numeric offset),
     carried unchanged.
 14. **key_state hash and signature.** `keyStateHash = SHA-256(JCS(record))`.
@@ -113,7 +125,17 @@ address verifyingContract)` with no salt: name `Vana Data Portability`,
     `{ keyState, signature, delegateCiphertexts? }` (item 21);
     `keyStateHash` covers `keyState` only, never the signature or the map. The validator
     first rejects any record that fails the strict schema (`SCHEMA_INVALID`),
-    then applies the spec 4.6 checks in order; "byte-identical legacy wrap"
+    then applies the spec 4.6 checks in order. The full code order, which the
+    gateway mirrors: `SCHEMA_INVALID`, `SIGNER_MISMATCH`,
+    `VERSION_UNSUPPORTED`, `ROOT_VER_NOT_NEXT`, `DRK_ID_CHANGED`,
+    `CREATED_AT_CHANGED`, `STREAM_ROOT_CHANGED`, `STREAM_ROOT_INVALID`,
+    `STREAM_ROOT_LEGACY_WITHOUT_WRAP`, `CODE_WRAP_COUNT`, `LEGACY_WRAP_COUNT`,
+    `LEGACY_WRAP_DROPPED`, `LEGACY_WRAP_ALTERED`, `WRAP_ID_MISMATCH`,
+    `DUPLICATE_WRAP_ID`, then the ciphertext codes of item 21
+    (`CIPHERTEXT_NOT_ALLOWED`, `CIPHERTEXT_LENGTH`, `CIPHERTEXT_MISMATCH`,
+    `CIPHERTEXT_MISSING`). `VERSION_UNSUPPORTED` and `STREAM_ROOT_INVALID`
+    cannot fire, because the strict schema refuses those values first; they
+    are reserved. "byte-identical legacy wrap"
     means equal JCS encodings of the two wrap objects, so property order in the
     submitted JSON does not matter. The pure validator has no request path: the
     gateway compares the path owner to the body owner itself. A reader of
@@ -148,8 +170,18 @@ signature }` with `rootVer` and `exp` as JSON numbers (both are far below
 ownerAddress, drkId, drk, streamRoot, issuedAt, capsule?`, serialized with
     `JSON.stringify` (not JCS) exactly as v1 is, then ECIES to the enclave key.
     `ownerAddress` is copied from the identity evidence; the agent compares it
-    case-insensitively to the bound signer. The sealed-secret submission
-    carries `envelopeVersion: 2`.
+    case-insensitively to the bound signer. The plaintext schema is strict
+    (unknown keys, also inside `capsule`, are refused), and a reader refuses a
+    delivery whose `drkId(drk)` is not its `drkId` field (`BINDING_MISMATCH`).
+    The sealed-secret submission is `{ userPsId, epoch, enclaveAddress,
+ciphertext, envelopeVersion: 2, drkId }` (`buildDrkSealedSecretSubmission`;
+    a JSON body with `userPsId` a `0x` 32-byte hex string, `epoch` a number,
+    `enclaveAddress` an address, `ciphertext` `0x`-hex; a version 1
+    submission is unchanged and carries no `drkId`),
+    `drkId` being the delivery's, 32 lowercase hex characters: the gateway
+    cannot read the ciphertext, so it refuses a version 2 seal whose `drkId`
+    is not the drkId of the owner's signed key_state record, and the enclave
+    refuses a delivery whose drkId differs from that record's (item 25).
 18. **Keyring.** `{ drk?, drkId?, legacyMasterSig?, streamRoot? }`. A keyring
     may be partial before unlock. Selecting a key for a framed object whose
     drkId the keyring does not hold raises a retryable `KeyUnavailable`; an
@@ -179,7 +211,7 @@ with kind delegate-hybrid)`, 65 + 1088 + 88 + 16 = 1257 bytes, hex in
     `@noble/hashes/hkdf`). Unwrap: check `id` against the holder's
     own two keys, `SHA-256(ct)` against `ctHash`, parse E (must start with
     `04` and be a valid point), decapsulate (never fails), derive `kek`, open
-    the GCM box, check prefix, owner and drkId. ML-KEM is FIPS 203 final, not
+    the GCM box, check prefix, owner and drkId, then `drkId(drk)` (item 25). ML-KEM is FIPS 203 final, not
     Kyber round 3. The SDK uses `ml_kem768` from `@noble/post-quantum`.
 20. **ML-KEM fixture seeds.** A holder key pair in a fixture is given as the
     64-byte keygen seed `d || z` (FIPS 203 ML-KEM.KeyGen_internal) and an
@@ -198,9 +230,12 @@ with kind delegate-hybrid)`, 65 + 1088 + 88 + 16 = 1257 bytes, hex in
     schema failure, `SCHEMA_INVALID`, because each kind's schema pins its
     role): `CIPHERTEXT_NOT_ALLOWED`
     (an entry whose id is not a delegate-hybrid wrap of the record),
-    `CIPHERTEXT_MISMATCH` (`SHA-256(ct)` differs from that wrap's `ctHash`),
+    `CIPHERTEXT_LENGTH` (an entry that is not 1257 bytes, 2514 hex
+    characters, even if it hashes to the `ctHash`: the KRS could never open
+    it), `CIPHERTEXT_MISMATCH` (`SHA-256(ct)` differs from that wrap's
+    `ctHash`, including a value that is not lowercase hex),
     `CIPHERTEXT_MISSING` (a delegate-hybrid wrap whose pair is neither stored
-    nor supplied), in that order.
+    nor supplied), in that order, each run over every entry before the next.
 22. **Release response.** `{ ct, keyState, signature }` where `ct` is a
     delegate-hybrid `ct` (item 19) addressed to `(ephemeralPub,
 ephemeralKemPub)` of the challenge, with AAD kind `delegate-hybrid` and
@@ -208,14 +243,17 @@ ephemeralKemPub)` of the challenge, with AAD kind `delegate-hybrid` and
 ephemeralKemPub1184))`, unprefixed hex; the plaintext is the delegate
     plaintext. The device verifies the record's signature first, builds the AAD
     from the record's owner and drkId, opens the box, then checks prefix,
-    owner and drkId.
+    owner and drkId, then `drkId(drk)` (item 25).
 23. **Fixture versions.** `drk-v1.wraps.json` and `drk-v1.protocol.json` are
     `version: 2` from the post-quantum change (delegate `ct` moved out of the
     record, hybrid wrap, two-key challenge and its response) and `version: 3`
     from the test-key change of item 24; `drk-v1.core.json` is `version: 2`
     from item 24. `drk-v1.protocol.json` is `version: 4` from the
-    `deviceKeysId` change of item 16; the wraps and core fixtures are
-    unchanged by it.
+    `deviceKeysId` change of item 16, and `version: 5` from the `drkId` in the
+    DrkDelivery sealed-secret submission (item 17, new `drkDelivery.submission`
+    entry; no earlier value changed). The wraps and core fixtures are
+    unchanged by both. The item 13 and 25 changes add rejections only: no
+    vector changed (`keyState.jcs` is byte-identical).
 
 24. **Test keys.** No fixture, input file, reference output or test stores a
     secp256k1 private key. Every private key in the vectors is a small integer
@@ -226,6 +264,17 @@ ephemeralKemPub1184))`, unprefixed hex; the plaintext is the delegate
     developer keys; they are withdrawn with core fixture version 2, wraps
     version 3 and protocol version 3, because the organisation's secret scan
     refuses any 64-hex key literal near a key-shaped name, published or not.
+
+25. **Key acceptance.** The drkId inside a wrap plaintext, a DrkDelivery or a
+    stanza is the writer's label, not proof: a client holding the wallet could
+    wrap another key under the record's drkId. A holder accepts a DRK only if
+    `drkId(drk)` equals the drkId of the owner's wallet-signed key_state
+    record, and never replaces a DRK it already holds with a different one
+    (the DRK cannot rotate in this version). In the SDK, `unwrapDelegate`,
+    `hybridOpen`, `unwrapHybrid`, `unwrapCode`, `parseDrkDelivery` and
+    `openReleaseResponse` refuse a key whose drkId is not the expected one
+    with `BINDING_MISMATCH` and zero it; comparing the expected drkId with the
+    signed record, and refusing a replacement, is the holder's job.
 
 ## Headline vector values
 

@@ -172,6 +172,32 @@ describe("unwrapDelegate against the fixed-ephemeral vector", () => {
   });
 });
 
+describe("unwrapDelegate: the carried DRK must hash to the expected drkId", () => {
+  it("refuses a wrap labelled with the record's drkId that carries another DRK", async () => {
+    const otherDrk = new Uint8Array(drk);
+    otherDrk[0] ^= 0x01;
+    const { wrap, ct } = await wrapToDelegate(provider, {
+      owner,
+      drkId,
+      drk: otherDrk,
+      pub: secp256k1.getPublicKey(serverKey, false),
+      role: "server",
+      label: "server",
+    });
+    await expect(
+      unwrapDelegate(provider, serverKey, wrap, ct, binding),
+    ).rejects.toThrow(
+      expect.objectContaining({ name: "WrapError", code: "BINDING_MISMATCH" }),
+    );
+    expect(() =>
+      parseDelegatePlaintext(
+        delegatePlaintext(owner, drkId, otherDrk),
+        binding,
+      ),
+    ).toThrow(expect.objectContaining({ code: "BINDING_MISMATCH" }));
+  });
+});
+
 describe("wrapToDelegate", () => {
   it("returns the record wrap and its ct, which the holder can open", async () => {
     const { wrap, ct } = await wrapToDelegate(provider, {

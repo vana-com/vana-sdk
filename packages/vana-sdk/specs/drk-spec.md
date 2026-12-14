@@ -13,8 +13,8 @@ and an independent Python implementation written from the spec text alone
 | File                                                     | Spec sections           | Holds                                                                                                                                                                                                                                                                                                      |
 | -------------------------------------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `src/crypto/drk/fixtures/drk-v1.core.json`               | 4.2, 4.3                | drkId, scope key, frames, sniff and rejection cases, keyring selection cases                                                                                                                                                                                                                               |
-| `src/crypto/drk/fixtures/drk-v1.wraps.json` (version 2)  | 4.4                     | AAD strings, recovery code encoding and normalization, Argon2id KEK, code wrap, capsule, the server delegate wrap with its ctHash and ECIES ct, the KRS delegate-hybrid wrap with every intermediate (seeds, kemPub, kemCt, ss1, ss2, kek, ct), and the release response ct to the device's ephemeral keys |
-| `src/protocol/fixtures/drk-v1.protocol.json` (version 2) | 4.1, 4.5, 4.6, 4.7, 4.9 | key_state (code wrap plus KRS hybrid wrap) JCS, hash, EIP-712 digest and signature; the PUT body with `delegateCiphertexts`; two-key ReleaseChallenge digest and signature; the release response; DrkDelivery v2 plaintext                                                                                 |
+| `src/crypto/drk/fixtures/drk-v1.wraps.json` (version 3)  | 4.4                     | AAD strings, recovery code encoding and normalization, Argon2id KEK, code wrap, capsule, the server delegate wrap with its ctHash and ECIES ct, the KRS delegate-hybrid wrap with every intermediate (seeds, kemPub, kemCt, ss1, ss2, kek, ct), and the release response ct to the device's ephemeral keys |
+| `src/protocol/fixtures/drk-v1.protocol.json` (version 4) | 4.1, 4.5, 4.6, 4.7, 4.9 | key_state (code wrap plus KRS hybrid wrap) JCS, hash, EIP-712 digest and signature; the PUT body with `delegateCiphertexts`; ReleaseChallenge (deviceKeysId) digest and signature; the release response; DrkDelivery v2 plaintext                                                                          |
 
 All three are computed from one set of fixed inputs (owner key, DRK, code,
 nonces, holder keys, chain id, verifying contract). The private keys are the
@@ -120,14 +120,30 @@ address verifyingContract)` with no salt: name `Vana Data Portability`,
     GET verifies the signature and that `record.owner` is the owner it asked
     for (`verifyKeyStateRecord`).
 16. **ReleaseChallenge.** Type `ReleaseChallenge(address owner,uint64 rootVer,
-bytes32 delegateId,bytes16 nonce,uint64 exp,bytes ephemeralPub,bytes
-ephemeralKemPub)` under the same domain. `ephemeralPub` is the 65-byte
-    uncompressed secp256k1 key and `ephemeralKemPub` the 1184-byte ML-KEM-768
-    encapsulation key of the device's ephemeral pair, both hashed as dynamic
-    `bytes` and both `0x`-hex in the message; `nonce` is left-aligned in its
-    32-byte word as the ABI requires for `bytes16`. The challenge is expired
-    when `now >= exp`. The earlier single-key type is withdrawn; see item 22
-    for the response.
+bytes32 delegateId,bytes16 nonce,uint64 exp,bytes32 deviceKeysId)` under
+    the same domain. `deviceKeysId = keccak256("vana.drk.delegate-hybrid.v1" ||
+ephemeralPub65 || ephemeralKemPub1184)`, the same 32 bytes as the release
+    response id of item 22, `0x`-hex in the message and encoded as the
+    `bytes32` word itself (not hashed again, unlike the `bytes` fields it
+    replaces). Reusing the delegate-hybrid id domain is deliberate: the
+    device's ephemeral pair is the holder the response is wrapped to, so one
+    value names it in both places. It commits the signature
+    to the device's two ephemeral keys (65-byte uncompressed secp256k1 key,
+    1184-byte ML-KEM-768 encapsulation key) without putting 1249 bytes of key
+    material in the typed data, so a hardware wallet signs and shows six short
+    fields. The release request body still carries `ephemeralPub` and
+    `ephemeralKemPub` in full (`0x`-hex) beside the struct fields and the
+    signature, and does not carry `deviceKeysId`: a flat JSON object
+    `{ owner, rootVer, delegateId, nonce, exp, ephemeralPub, ephemeralKemPub,
+signature }` with `rootVer` and `exp` as JSON numbers (both are far below
+    2^53). The verifier refuses an `ephemeralPub` that is not a 65-byte
+    `04`-prefixed valid point or an `ephemeralKemPub` that is not 1184 bytes
+    before it recomputes the id; the verifier recomputes it
+    from the two keys, so a swapped key changes the digest and the signer check
+    fails. `nonce` is left-aligned in its 32-byte word as the ABI requires for
+    `bytes16`. The challenge is expired when `now >= exp`. The two earlier
+    types (single key; two `bytes` key fields) are withdrawn; see item 22 for
+    the response.
 17. **DrkDelivery v2.** JSON property order `v, userPsId, epoch, enclaveAddress,
 ownerAddress, drkId, drk, streamRoot, issuedAt, capsule?`, serialized with
     `JSON.stringify` (not JCS) exactly as v1 is, then ECIES to the enclave key.
@@ -197,7 +213,9 @@ ephemeralKemPub1184))`, unprefixed hex; the plaintext is the delegate
     `version: 2` from the post-quantum change (delegate `ct` moved out of the
     record, hybrid wrap, two-key challenge and its response) and `version: 3`
     from the test-key change of item 24; `drk-v1.core.json` is `version: 2`
-    from item 24.
+    from item 24. `drk-v1.protocol.json` is `version: 4` from the
+    `deviceKeysId` change of item 16; the wraps and core fixtures are
+    unchanged by it.
 
 24. **Test keys.** No fixture, input file, reference output or test stores a
     secp256k1 private key. Every private key in the vectors is a small integer
@@ -233,7 +251,8 @@ private key is its `*KeyIndex` as a 32-byte scalar (item 24).
 | KRS hybrid ctHash                                             | `c22392b3718a1846b9f183e854fa29eecee24ea45eb8b88f414ca118a5d9b69c` |
 | keyStateHash (rootVer 1; code wrap, KRS hybrid wrap)          | `e8c5cd924ecaa18ca0f3300b0d5f7a06e4564bf3851bcc37d86dbe98b5c20a30` |
 | KeyState EIP-712 digest                                       | `e567c74749dc5e85ef102b4e547599495a5e595d04166f63d9348c58df66889e` |
-| ReleaseChallenge EIP-712 digest (two ephemeral keys)          | `31967e9247deaa1d39a586310c61bfcf68ead744f57ee6b4243055f9605d9e56` |
+| ReleaseChallenge deviceKeysId (= release response id)         | `87a2e2de3c36d4e4a20e5f412bef31c3909e001b92c4b83f5c89dd089c4f97a1` |
+| ReleaseChallenge EIP-712 digest (six fields, deviceKeysId)    | `b2ef9513a7b8c42978e99865151d45381f4b99c8c32bb2579bafacc3a3756b75` |
 | release response id (over the device's two keys)              | `87a2e2de3c36d4e4a20e5f412bef31c3909e001b92c4b83f5c89dd089c4f97a1` |
 | release response SHA-256(ct)                                  | `943161a9172bbd166c77052d82014fe85660c118f9c37d257a4452831cbb511f` |
 

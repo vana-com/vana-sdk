@@ -1,5 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { bytesToHex, hashTypedData, hexToBytes, type Hex } from "viem";
+import {
+  bytesToHex,
+  concatHex,
+  encodeAbiParameters,
+  hashStruct,
+  hashTypedData,
+  hexToBytes,
+  keccak256,
+  pad,
+  toHex,
+  type Hex,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { keyFromIndex, keyHexFromIndex } from "../tests/helpers/test-keys";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
@@ -20,6 +31,7 @@ import {
   openReleaseResponse,
   releaseChallengeDigest,
   releaseChallengeDomain,
+  releaseDeviceKeysId,
   releaseRequestMessage,
   releaseResponseId,
   signReleaseChallenge,
@@ -27,6 +39,7 @@ import {
   type ReleaseChallengeMessage,
   type ReleaseRequest,
   type ReleaseResponse,
+  type UnsignedReleaseRequest,
 } from "./key-release";
 import { keyStateDomain, parseKeyState, signKeyState } from "./key-state";
 
@@ -52,16 +65,26 @@ const hex0x = (value: string): Hex => `0x${value}`;
 const vector = fixture.releaseChallenge;
 const responseVector = fixture.releaseResponse;
 const owner = privateKeyToAccount(keyHexFromIndex(fixture.owner.ownerKeyIndex));
+// The wire request: struct fields without deviceKeysId, plus both keys.
+const unsigned: UnsignedReleaseRequest = {
+  owner: vector.message.owner as Hex,
+  rootVer: vector.message.rootVer,
+  delegateId: vector.message.delegateId as Hex,
+  nonce: vector.message.nonce as Hex,
+  exp: vector.message.exp,
+  ephemeralPub: vector.ephemeralPub as Hex,
+  ephemeralKemPub: vector.ephemeralKemPub as Hex,
+};
 const message: ReleaseChallengeMessage = {
   owner: vector.message.owner as Hex,
   rootVer: BigInt(vector.message.rootVer),
   delegateId: vector.message.delegateId as Hex,
   nonce: vector.message.nonce as Hex,
   exp: BigInt(vector.message.exp),
-  ephemeralPub: vector.message.ephemeralPub as Hex,
-  ephemeralKemPub: vector.message.ephemeralKemPub as Hex,
+  deviceKeysId: vector.message.deviceKeysId as Hex,
 };
 const signature = vector.signature as Hex;
+const request: ReleaseRequest = { ...unsigned, signature };
 const before = vector.message.exp - 1;
 
 const record = parseKeyState(fixture.keyState.record);
@@ -98,7 +121,7 @@ async function openError(
 
 describe("ReleaseChallenge (spec 4.7, drk-spec item 16)", () => {
   it("derives the fixture inputs from the KRS and the device keys", () => {
-    expect(fixture.version).toBe(3);
+    expect(fixture.version).toBe(4);
     const krs = privateKeyToAccount(keyHexFromIndex(vector.krsKeyIndex));
     expect(krs.publicKey.slice(2)).toBe(vector.krsPub);
     const krsKem = ml_kem768.keygen(hexToBytes(hex0x(vector.krsKemSeed64)));
@@ -113,98 +136,182 @@ describe("ReleaseChallenge (spec 4.7, drk-spec item 16)", () => {
     const device = privateKeyToAccount(
       keyHexFromIndex(vector.releaseEphemeralKeyIndex),
     );
-    expect(device.publicKey).toBe(vector.message.ephemeralPub);
-    expect(bytesToHex(deviceKem.publicKey)).toBe(
-      vector.message.ephemeralKemPub,
-    );
+    expect(device.publicKey).toBe(vector.ephemeralPub);
+    expect(bytesToHex(deviceKem.publicKey)).toBe(vector.ephemeralKemPub);
     expect(RELEASE_CHALLENGE_TTL_SECONDS).toBe(300);
   });
 
-  it("uses the key_state domain and the two-key ReleaseChallenge struct", () => {
+  it("derives deviceKeysId as 0x || the release response id of the device keys", () => {
+    const id = releaseDeviceKeysId(
+      unsigned.ephemeralPub,
+      unsigned.ephemeralKemPub,
+    );
+    expect(id).toBe(vector.message.deviceKeysId);
+    expect(id).toBe(
+      hex0x(releaseResponseId(unsigned.ephemeralPub, unsigned.ephemeralKemPub)),
+    );
+    expect(id).toBe(hex0x(responseVector.id));
+    expect(id).toBe(
+      keccak256(
+        concatHex([
+          toHex("vana.drk.delegate-hybrid.v1"),
+          unsigned.ephemeralPub,
+          unsigned.ephemeralKemPub,
+        ]),
+      ),
+    );
+    expect(() => releaseDeviceKeysId(unsigned.ephemeralPub, "0x00")).toThrow(
+      ReleaseResponseError,
+    );
+  });
+
+  it("pins the six-field type string", () => {
     expect(releaseChallengeDomain(config)).toEqual(keyStateDomain(config));
-    expect(RELEASE_CHALLENGE_TYPES).toEqual({
-      ReleaseChallenge: [
-        { name: "owner", type: "address" },
-        { name: "rootVer", type: "uint64" },
-        { name: "delegateId", type: "bytes32" },
-        { name: "nonce", type: "bytes16" },
-        { name: "exp", type: "uint64" },
-        { name: "ephemeralPub", type: "bytes" },
-        { name: "ephemeralKemPub", type: "bytes" },
+    const fields = RELEASE_CHALLENGE_TYPES.ReleaseChallenge.map(
+      (field) => `${field.type} ${field.name}`,
+    ).join(",");
+    const typeString = `ReleaseChallenge(${fields})`;
+    expect(typeString).toBe(
+      "ReleaseChallenge(address owner,uint64 rootVer,bytes32 delegateId,bytes16 nonce,uint64 exp,bytes32 deviceKeysId)",
+    );
+    // hashStruct = keccak(typeHash || encoded fields) with that exact string,
+    // and bytes16 nonce left-aligned in its word.
+    const encoded = encodeAbiParameters(
+      [
+        { type: "bytes32" },
+        { type: "address" },
+        { type: "uint64" },
+        { type: "bytes32" },
+        { type: "bytes32" },
+        { type: "uint64" },
+        { type: "bytes32" },
       ],
-    });
-    const typed = buildReleaseChallengeTypedData(config, message);
+      [
+        keccak256(toHex(typeString)),
+        message.owner,
+        message.rootVer,
+        message.delegateId,
+        pad(message.nonce, { dir: "right" }),
+        message.exp,
+        message.deviceKeysId,
+      ],
+    );
+    expect(
+      hashStruct({
+        data: message,
+        primaryType: "ReleaseChallenge",
+        types: RELEASE_CHALLENGE_TYPES,
+      }),
+    ).toBe(keccak256(encoded));
+  });
+
+  it("builds a six-field message from the request and hashes it to the fixture digest", () => {
+    expect(Object.keys(vector.message)).toEqual([
+      "owner",
+      "rootVer",
+      "delegateId",
+      "nonce",
+      "exp",
+      "deviceKeysId",
+    ]);
+    expect(releaseRequestMessage(unsigned)).toEqual(message);
+    // A signed body rebuilds the same struct; the signature is not part of it.
+    expect(releaseRequestMessage(request)).toEqual(message);
+    const typed = buildReleaseChallengeTypedData(config, unsigned);
     expect(typed.primaryType).toBe("ReleaseChallenge");
+    expect(Object.keys(typed.message)).toEqual(Object.keys(vector.message));
     expect(typed.message).toEqual(message);
     expect(hashTypedData(typed)).toBe(vector.digest);
-    expect(releaseChallengeDigest(config, message)).toBe(vector.digest);
+    expect(releaseChallengeDigest(config, unsigned)).toBe(vector.digest);
   });
 
   it("signs the digest deterministically with the owner key", async () => {
-    expect(await signReleaseChallenge(owner, config, message)).toBe(signature);
-  });
-
-  it("rebuilds the struct from a release request body", () => {
-    const request: ReleaseRequest = {
-      ...vector.message,
-      owner: vector.message.owner as Hex,
-      delegateId: vector.message.delegateId as Hex,
-      nonce: vector.message.nonce as Hex,
-      ephemeralPub: vector.message.ephemeralPub as Hex,
-      ephemeralKemPub: vector.message.ephemeralKemPub as Hex,
-      signature,
-    };
-    expect(releaseRequestMessage(request)).toEqual(message);
+    expect(await signReleaseChallenge(owner, config, unsigned)).toBe(signature);
   });
 
   it("verifies owner and expiry", async () => {
     expect(
-      await verifyReleaseChallenge(config, message, signature, before),
+      await verifyReleaseChallenge(config, request, signature, before),
     ).toEqual({ ok: true });
     expect(
       await verifyReleaseChallenge(
         config,
-        message,
+        request,
         signature,
         vector.message.exp,
       ),
     ).toMatchObject({ ok: false, code: "CHALLENGE_EXPIRED" });
-    // Every signed field is bound: tampering breaks recovery.
-    const otherPub = privateKeyToAccount(
-      keyHexFromIndex(vector.krsKeyIndex),
-    ).publicKey;
-    const kemBytes = hexToBytes(message.ephemeralKemPub);
-    kemBytes[0] ^= 1;
-    const tampered: Partial<ReleaseChallengeMessage>[] = [
-      { rootVer: 2n },
+    expect(
+      await verifyReleaseChallenge(config, request, "0x00", before),
+    ).toMatchObject({ ok: false, code: "SIGNER_MISMATCH" });
+  });
+
+  it("binds every struct field: a tampered request fails the signer check", async () => {
+    const tampered: Partial<UnsignedReleaseRequest>[] = [
+      { rootVer: 2 },
       { nonce: `0x${"ff".repeat(16)}` },
       { delegateId: `0x${"ff".repeat(32)}` },
-      { exp: message.exp + 1n },
+      { exp: unsigned.exp + 1 },
       {
         owner: privateKeyToAccount(keyHexFromIndex(vector.krsKeyIndex)).address,
       },
-      { ephemeralPub: otherPub },
-      { ephemeralKemPub: bytesToHex(kemBytes) },
     ];
     for (const change of tampered) {
       expect(
         await verifyReleaseChallenge(
           config,
-          { ...message, ...change },
+          { ...request, ...change },
           signature,
           before,
         ),
       ).toMatchObject({ ok: false, code: "SIGNER_MISMATCH" });
     }
-    expect(
-      await verifyReleaseChallenge(config, message, "0x00", before),
-    ).toMatchObject({ ok: false, code: "SIGNER_MISMATCH" });
   });
 
-  it("rejects ephemeral keys, delegateId and nonce of the wrong shape before checking the signature", async () => {
-    const kem = message.ephemeralKemPub;
-    const pub = message.ephemeralPub;
-    const bad: Partial<ReleaseChallengeMessage>[] = [
+  it("refuses a relay that swaps either device key in a signed request", async () => {
+    // A relay keeps the owner's signature and substitutes its own keys, so
+    // the KRS would seal the DRK to the relay. deviceKeysId is recomputed
+    // from the body, so the digest changes and the signer check fails.
+    const relayPub = privateKeyToAccount(
+      keyHexFromIndex(vector.krsKeyIndex),
+    ).publicKey;
+    const relayKem = bytesToHex(
+      ml_kem768.keygen(hexToBytes(hex0x(vector.krsKemSeed64))).publicKey,
+    );
+    const swaps: Partial<UnsignedReleaseRequest>[] = [
+      { ephemeralPub: relayPub },
+      { ephemeralKemPub: relayKem },
+      { ephemeralPub: relayPub, ephemeralKemPub: relayKem },
+    ];
+    for (const change of swaps) {
+      expect(
+        await verifyReleaseChallenge(
+          config,
+          { ...request, ...change },
+          signature,
+          before,
+        ),
+      ).toMatchObject({ ok: false, code: "SIGNER_MISMATCH" });
+    }
+    // A deviceKeysId smuggled into the body is never read.
+    const smuggled = {
+      ...request,
+      ephemeralKemPub: relayKem,
+      deviceKeysId: vector.message.deviceKeysId,
+    };
+    expect(
+      await verifyReleaseChallenge(config, smuggled, signature, before),
+    ).toMatchObject({ ok: false, code: "SIGNER_MISMATCH" });
+    // The untouched request still verifies.
+    expect(
+      await verifyReleaseChallenge(config, request, signature, before),
+    ).toEqual({ ok: true });
+  });
+
+  it("rejects ephemeral keys, struct integers, delegateId and nonce of the wrong shape before checking the signature", async () => {
+    const kem = unsigned.ephemeralKemPub;
+    const pub = unsigned.ephemeralPub;
+    const bad: Partial<UnsignedReleaseRequest>[] = [
       { ephemeralKemPub: kem.slice(0, -2) as Hex },
       { ephemeralKemPub: `${kem}00` },
       { ephemeralKemPub: "0x" },
@@ -219,41 +326,37 @@ describe("ReleaseChallenge (spec 4.7, drk-spec item 16)", () => {
       expect(
         await verifyReleaseChallenge(
           config,
-          { ...message, ...change },
+          { ...request, ...change },
           signature,
           before,
         ),
       ).toMatchObject({ ok: false, code: "EPHEMERAL_KEY_INVALID" });
     }
-    // delegateId and nonce lengths are checked beside the keys.
-    const malformed: Partial<ReleaseChallengeMessage>[] = [
-      { delegateId: message.delegateId.slice(0, -2) as Hex },
-      { delegateId: `${message.delegateId}00` },
-      { delegateId: message.delegateId.slice(2) as Hex },
-      { nonce: message.nonce.slice(0, -2) as Hex },
-      { nonce: `${message.nonce}00` },
+    const malformed: Partial<UnsignedReleaseRequest>[] = [
+      { delegateId: unsigned.delegateId.slice(0, -2) as Hex },
+      { delegateId: `${unsigned.delegateId}00` },
+      { delegateId: unsigned.delegateId.slice(2) as Hex },
+      { nonce: unsigned.nonce.slice(0, -2) as Hex },
+      { nonce: `${unsigned.nonce}00` },
       { nonce: "0xzz" as Hex },
+      { rootVer: -1 },
+      { rootVer: 1.5 },
+      { exp: Number.MAX_SAFE_INTEGER + 1 },
+      { exp: "1" as unknown as number },
     ];
     for (const change of malformed) {
-      expect(
-        await verifyReleaseChallenge(
-          config,
-          { ...message, ...change },
-          signature,
-          before,
-        ),
-      ).toMatchObject({ ok: false, code: "CHALLENGE_INVALID" });
+      // CHALLENGE_INVALID wins even beside a bad key.
+      for (const keys of [{}, { ephemeralKemPub: "0x" as Hex }]) {
+        expect(
+          await verifyReleaseChallenge(
+            config,
+            { ...request, ...keys, ...change },
+            signature,
+            before,
+          ),
+        ).toMatchObject({ ok: false, code: "CHALLENGE_INVALID" });
+      }
     }
-    // Even a valid owner signature over a short KEM key is refused.
-    const short = { ...message, ephemeralKemPub: kem.slice(0, -2) as Hex };
-    expect(
-      await verifyReleaseChallenge(
-        config,
-        short,
-        await signReleaseChallenge(owner, config, short),
-        before,
-      ),
-    ).toMatchObject({ ok: false, code: "EPHEMERAL_KEY_INVALID" });
   });
 });
 
@@ -267,8 +370,8 @@ describe("release response (drk-spec item 22)", () => {
       owner: record.owner,
       drkId: record.drkId,
       drk,
-      pub: hexToBytes(message.ephemeralPub),
-      kemPub: hexToBytes(message.ephemeralKemPub),
+      pub: hexToBytes(unsigned.ephemeralPub),
+      kemPub: hexToBytes(unsigned.ephemeralKemPub),
       ephemeralPrivateKey: keyFromIndex(responseVector.senderEphemeralKeyIndex),
       encapsulationSeed: hexToBytes(hex0x(responseVector.encapsSeed32)),
     });
@@ -294,8 +397,8 @@ describe("release response (drk-spec item 22)", () => {
     expect(other.ephemeralPub).not.toBe(keys.ephemeralPub);
     expect(other.ephemeralKemPub).not.toBe(keys.ephemeralKemPub);
 
-    const challenge: ReleaseChallengeMessage = {
-      ...message,
+    const challenge: UnsignedReleaseRequest = {
+      ...unsigned,
       ephemeralPub: keys.ephemeralPub,
       ephemeralKemPub: keys.ephemeralKemPub,
     };
@@ -342,8 +445,8 @@ describe("release response (drk-spec item 22)", () => {
       drk,
       owner: "0xnot-an-address" as Hex,
       drkId: record.drkId,
-      ephemeralPub: message.ephemeralPub,
-      ephemeralKemPub: message.ephemeralKemPub,
+      ephemeralPub: unsigned.ephemeralPub,
+      ephemeralKemPub: unsigned.ephemeralKemPub,
       keyState: record,
       signature: recordSignature,
     }).then(
@@ -363,13 +466,16 @@ describe("release response (drk-spec item 22)", () => {
   });
 
   it("addresses the AAD to the id over the device's two keys", () => {
-    const id = releaseResponseId(message.ephemeralPub, message.ephemeralKemPub);
+    const id = releaseResponseId(
+      unsigned.ephemeralPub,
+      unsigned.ephemeralKemPub,
+    );
     expect(id).toBe(responseVector.id);
     expect(id).toBe(wrapsFixture.delegate.release.id);
     expect(responseVector.aad).toBe(
       `vana-drk-wrap/v1|${record.owner}|${record.drkId}|delegate-hybrid|${id}`,
     );
-    expect(() => releaseResponseId(message.ephemeralPub, "0x00")).toThrow(
+    expect(() => releaseResponseId(unsigned.ephemeralPub, "0x00")).toThrow(
       ReleaseResponseError,
     );
   });
@@ -456,8 +562,8 @@ describe("release response (drk-spec item 22)", () => {
       drk: otherDrk,
       owner: record.owner,
       drkId: otherDrkId,
-      ephemeralPub: message.ephemeralPub,
-      ephemeralKemPub: message.ephemeralKemPub,
+      ephemeralPub: unsigned.ephemeralPub,
+      ephemeralKemPub: unsigned.ephemeralKemPub,
       keyState: otherRecord,
       signature: await signKeyState(owner, config, otherRecord),
     });
@@ -471,8 +577,8 @@ describe("release response (drk-spec item 22)", () => {
       drk,
       owner: record.owner,
       drkId: record.drkId,
-      ephemeralPub: message.ephemeralPub,
-      ephemeralKemPub: message.ephemeralKemPub,
+      ephemeralPub: unsigned.ephemeralPub,
+      ephemeralKemPub: unsigned.ephemeralKemPub,
       keyState: record,
       signature: recordSignature,
     };
@@ -496,7 +602,7 @@ describe("release response (drk-spec item 22)", () => {
     expect(
       await codeOf({
         ...base,
-        ephemeralKemPub: message.ephemeralKemPub.slice(0, -2) as Hex,
+        ephemeralKemPub: unsigned.ephemeralKemPub.slice(0, -2) as Hex,
       }),
     ).toBe("RESPONSE_INVALID");
     expect(

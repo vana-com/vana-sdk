@@ -4,8 +4,11 @@
  *
  * The wallet signature authenticates the release request; the DRK is never
  * derived from it. `rootVer` binds the release to the current record and
- * `ephemeralPub` with `ephemeralKemPub` bind it to the requesting device. The
- * response is a delegate-hybrid ciphertext to those two keys (drk-spec items
+ * `deviceKeysId`, the hash of `ephemeralPub` and `ephemeralKemPub`, binds it
+ * to the requesting device. The request body carries the two keys, never the
+ * id: every function here that builds or verifies the typed data recomputes
+ * `deviceKeysId` from the keys, so a relay that swaps either key breaks the
+ * signature. The response is a delegate-hybrid ciphertext to those two keys (drk-spec items
  * 16 and 22), so a recorded release stays closed if secp256k1 alone is
  * broken later. The HTTP client and the service itself live elsewhere; this
  * module holds the shared shapes, the challenge signature and the two ends of
@@ -57,8 +60,7 @@ export const RELEASE_CHALLENGE_TYPES = {
     { name: "delegateId", type: "bytes32" },
     { name: "nonce", type: "bytes16" },
     { name: "exp", type: "uint64" },
-    { name: "ephemeralPub", type: "bytes" },
-    { name: "ephemeralKemPub", type: "bytes" },
+    { name: "deviceKeysId", type: "bytes32" },
   ],
 } as const;
 
@@ -67,7 +69,10 @@ export const RELEASE_EPHEMERAL_PUB_LENGTH = 65;
 /** Length of `ephemeralKemPub`: an ML-KEM-768 encapsulation key. */
 export const RELEASE_EPHEMERAL_KEM_PUB_LENGTH = ML_KEM_768_PUBLIC_KEY_LENGTH;
 
-/** The EIP-712 struct the wallet signs. */
+/**
+ * The EIP-712 struct the wallet signs (drk-spec item 16). Build it with
+ * {@link releaseRequestMessage}; never take `deviceKeysId` from a sender.
+ */
 export interface ReleaseChallengeMessage {
   owner: Address;
   rootVer: bigint;
@@ -77,10 +82,11 @@ export interface ReleaseChallengeMessage {
   nonce: Hex;
   /** Unix seconds. */
   exp: bigint;
-  /** 65-byte uncompressed secp256k1 key generated for this release only. */
-  ephemeralPub: Hex;
-  /** 1184-byte ML-KEM-768 encapsulation key generated for this release only. */
-  ephemeralKemPub: Hex;
+  /**
+   * `keccak256("vana.drk.delegate-hybrid.v1" || ephemeralPub65 ||
+   * ephemeralKemPub1184)`, 0x hex: {@link releaseDeviceKeysId}.
+   */
+  deviceKeysId: Hex;
 }
 
 /** Body of `POST /v1/release/challenge`. */
@@ -96,15 +102,31 @@ export interface ChallengeResponse {
   exp: number;
 }
 
-/** Body of `POST /v1/release`: the struct fields plus the signature. */
-export interface ReleaseRequest {
+/**
+ * A release request before it is signed: the struct fields except
+ * `deviceKeysId`, plus the two ephemeral keys it is computed from. The
+ * input of every function that builds, signs or verifies the challenge.
+ */
+export interface UnsignedReleaseRequest {
   owner: Address;
   rootVer: number;
+  /** The KRS's delegate-hybrid wrap id, 32 bytes, 0x hex. */
   delegateId: Hex;
+  /** 16 bytes from `POST /v1/release/challenge`, 0x hex. */
   nonce: Hex;
+  /** Unix seconds. */
   exp: number;
+  /** 65-byte uncompressed secp256k1 key generated for this release only. */
   ephemeralPub: Hex;
+  /** 1184-byte ML-KEM-768 encapsulation key generated for this release only. */
   ephemeralKemPub: Hex;
+}
+
+/**
+ * Body of `POST /v1/release`: the unsigned request plus the owner's
+ * signature. Carries the two keys in full and no `deviceKeysId`.
+ */
+export interface ReleaseRequest extends UnsignedReleaseRequest {
   signature: Hex;
 }
 
@@ -139,9 +161,34 @@ export function releaseChallengeDomain(
   return keyStateDomain(config);
 }
 
-/** Rebuilds the signed struct from a release request body. */
+/**
+ * `deviceKeysId` of drk-spec item 16: `0x` + {@link releaseResponseId}, the
+ * keccak256 over the domain string and the device's two ephemeral keys.
+ *
+ * @param ephemeralPub - 65-byte uncompressed key, 0x hex.
+ * @param ephemeralKemPub - 1184-byte ML-KEM-768 key, 0x hex.
+ * @returns 32 bytes as 0x hex.
+ * @throws {ReleaseResponseError} `RESPONSE_INVALID` on a wrong length or a
+ *   `ephemeralPub` without the `04` prefix. The curve point itself is not
+ *   checked here; {@link verifyReleaseChallenge} checks it.
+ */
+export function releaseDeviceKeysId(
+  ephemeralPub: Hex,
+  ephemeralKemPub: Hex,
+): Hex {
+  return `0x${releaseResponseId(ephemeralPub, ephemeralKemPub)}`;
+}
+
+/**
+ * Builds the signed struct from a release request, computing
+ * `deviceKeysId` from its two keys. A `signature` or any other extra
+ * property on `request` is ignored.
+ *
+ * @throws {ReleaseResponseError} `RESPONSE_INVALID` when a key is malformed
+ *   (see {@link releaseDeviceKeysId}).
+ */
 export function releaseRequestMessage(
-  request: ReleaseRequest,
+  request: UnsignedReleaseRequest,
 ): ReleaseChallengeMessage {
   return {
     owner: request.owner,
@@ -149,46 +196,52 @@ export function releaseRequestMessage(
     delegateId: request.delegateId,
     nonce: request.nonce,
     exp: BigInt(request.exp),
-    ephemeralPub: request.ephemeralPub,
-    ephemeralKemPub: request.ephemeralKemPub,
+    deviceKeysId: releaseDeviceKeysId(
+      request.ephemeralPub,
+      request.ephemeralKemPub,
+    ),
   };
 }
 
-/** Builds the typed data the owner's wallet signs for a release. */
+/**
+ * Builds the typed data the owner's wallet signs for a release; the message
+ * is {@link releaseRequestMessage} of `request`.
+ */
 export function buildReleaseChallengeTypedData(
   config: DataPortabilityGatewayConfig,
-  message: ReleaseChallengeMessage,
+  request: UnsignedReleaseRequest,
 ) {
   return {
     domain: releaseChallengeDomain(config),
     types: RELEASE_CHALLENGE_TYPES,
     primaryType: "ReleaseChallenge" as const,
-    message,
+    message: releaseRequestMessage(request),
   };
 }
 
 /** The EIP-712 digest the owner signs for a release. */
 export function releaseChallengeDigest(
   config: DataPortabilityGatewayConfig,
-  message: ReleaseChallengeMessage,
+  request: UnsignedReleaseRequest,
 ): Hex {
-  return hashTypedData(buildReleaseChallengeTypedData(config, message));
+  return hashTypedData(buildReleaseChallengeTypedData(config, request));
 }
 
 /**
  * Signs a release challenge with a local account.
  *
- * @param account - The owner's account; must be `message.owner`.
+ * @param account - The owner's account; must be `request.owner`.
  * @param config - Gateway chain and contract configuration.
- * @param message - The challenge struct.
- * @returns The 65-byte EIP-712 signature as 0x hex.
+ * @param request - The unsigned request with both ephemeral keys.
+ * @returns The 65-byte EIP-712 signature as 0x hex; the request body is
+ *   `{ ...request, signature }`.
  */
 export async function signReleaseChallenge(
   account: LocalAccount,
   config: DataPortabilityGatewayConfig,
-  message: ReleaseChallengeMessage,
+  request: UnsignedReleaseRequest,
 ): Promise<Hex> {
-  return account.signTypedData(buildReleaseChallengeTypedData(config, message));
+  return account.signTypedData(buildReleaseChallengeTypedData(config, request));
 }
 
 export type ReleaseChallengeCode =
@@ -208,6 +261,11 @@ function hexOfLength(value: unknown, length: number): Uint8Array | undefined {
   }
   const bytes = hexToBytes(value as Hex);
   return bytes.length === length ? bytes : undefined;
+}
+
+/** Whether `value` fits a `uint64` and is exact as a JS number. */
+function isUint64Number(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 /** Whether `value` is a 0x address in any letter case. */
@@ -230,41 +288,48 @@ function isUncompressedPoint(bytes: Uint8Array | undefined): boolean {
 
 /**
  * Checks the request-local KRS conditions, in order: `owner` is an address,
- * `delegateId` is 32 bytes and `nonce` 16 bytes of 0x hex
- * (`CHALLENGE_INVALID`); the two ephemeral keys have the right shape (`ephemeralPub` a 65-byte `04`-prefixed curve point,
- * `ephemeralKemPub` 1184 bytes; `EPHEMERAL_KEY_INVALID`), the signature recovers to `message.owner`,
- * and the challenge has not expired (`now >= exp` is expired). Nonce state,
+ * `rootVer` and `exp` are non-negative safe integers, `delegateId` is 32
+ * bytes and `nonce` 16 bytes of 0x hex (`CHALLENGE_INVALID`); the two
+ * ephemeral keys have the right shape (`ephemeralPub` a 65-byte
+ * `04`-prefixed curve point, `ephemeralKemPub` 1184 bytes;
+ * `EPHEMERAL_KEY_INVALID`); the signature over the struct with
+ * `deviceKeysId` recomputed from those two keys recovers to `request.owner`
+ * (`SIGNER_MISMATCH`, so a swapped key fails here); and the challenge has
+ * not expired (`now >= exp` is expired, `CHALLENGE_EXPIRED`). Nonce state,
  * the gateway record, the rootVer pin, rate limits and the kill switch are
  * the service's own checks; the FIPS 203 encapsulation key check runs when
  * the response is sealed ({@link buildReleaseResponse}).
  *
  * @param config - Gateway chain and contract configuration.
- * @param message - The challenge struct from the request.
+ * @param request - The request body; a `ReleaseRequest` may be passed as is,
+ *   its `signature` property is ignored in favour of `signature`.
  * @param signature - 0x-prefixed EIP-712 signature.
  * @param now - Current time in Unix seconds.
  * @returns `{ ok: true }` or the first failing check.
  */
 export async function verifyReleaseChallenge(
   config: DataPortabilityGatewayConfig,
-  message: ReleaseChallengeMessage,
+  request: UnsignedReleaseRequest,
   signature: Hex,
   now: number,
 ): Promise<ReleaseChallengeResult> {
   if (
-    !isOwnerAddress(message.owner) ||
-    hexOfLength(message.delegateId, 32) === undefined ||
-    hexOfLength(message.nonce, 16) === undefined
+    !isOwnerAddress(request.owner) ||
+    !isUint64Number(request.rootVer) ||
+    !isUint64Number(request.exp) ||
+    hexOfLength(request.delegateId, 32) === undefined ||
+    hexOfLength(request.nonce, 16) === undefined
   ) {
     return {
       ok: false,
       code: "CHALLENGE_INVALID",
       message:
-        "owner must be an address, delegateId 32 bytes and nonce 16 bytes of 0x hex",
+        "owner must be an address, rootVer and exp non-negative integers, delegateId 32 bytes and nonce 16 bytes of 0x hex",
     };
   }
   if (
     !isUncompressedPoint(
-      hexOfLength(message.ephemeralPub, RELEASE_EPHEMERAL_PUB_LENGTH),
+      hexOfLength(request.ephemeralPub, RELEASE_EPHEMERAL_PUB_LENGTH),
     )
   ) {
     return {
@@ -274,7 +339,7 @@ export async function verifyReleaseChallenge(
     };
   }
   if (
-    hexOfLength(message.ephemeralKemPub, RELEASE_EPHEMERAL_KEM_PUB_LENGTH) ===
+    hexOfLength(request.ephemeralKemPub, RELEASE_EPHEMERAL_KEM_PUB_LENGTH) ===
     undefined
   ) {
     return {
@@ -283,10 +348,11 @@ export async function verifyReleaseChallenge(
       message: `ephemeralKemPub must be ${RELEASE_EPHEMERAL_KEM_PUB_LENGTH} bytes`,
     };
   }
+  // Both keys are well formed, so deviceKeysId is computable from here on.
   let signer: Address;
   try {
     signer = await recoverTypedDataAddress({
-      ...buildReleaseChallengeTypedData(config, message),
+      ...buildReleaseChallengeTypedData(config, request),
       signature,
     });
   } catch {
@@ -296,18 +362,18 @@ export async function verifyReleaseChallenge(
       message: "Signature is malformed",
     };
   }
-  if (!isAddressEqual(signer, message.owner)) {
+  if (!isAddressEqual(signer, request.owner)) {
     return {
       ok: false,
       code: "SIGNER_MISMATCH",
       message: "Signature does not recover to owner",
     };
   }
-  if (BigInt(Math.floor(now)) >= message.exp) {
+  if (BigInt(Math.floor(now)) >= BigInt(request.exp)) {
     return {
       ok: false,
       code: "CHALLENGE_EXPIRED",
-      message: `Challenge expired at ${message.exp}`,
+      message: `Challenge expired at ${request.exp}`,
     };
   }
   return { ok: true };
@@ -565,7 +631,8 @@ export async function openReleaseResponse(
 
 /**
  * The id the release response's AAD uses: `hybridDelegateId(ephemeralPub,
- * ephemeralKemPub)`, unprefixed hex (drk-spec item 22).
+ * ephemeralKemPub)`, unprefixed hex (drk-spec item 22). The challenge's
+ * `deviceKeysId` is the same 32 bytes with `0x` ({@link releaseDeviceKeysId}).
  *
  * @param ephemeralPub - 65-byte uncompressed key, 0x hex.
  * @param ephemeralKemPub - 1184-byte ML-KEM-768 key, 0x hex.
@@ -607,7 +674,8 @@ export interface ReleaseKeys {
  *
  * @remarks
  * The pairs serve one release only: put the two public keys in one
- * `ReleaseChallenge`, pass the two private keys to
+ * {@link UnsignedReleaseRequest} (the challenge signs their
+ * `deviceKeysId`), pass the two private keys to
  * {@link openReleaseResponse}, then discard them (overwrite both arrays with
  * zeros). Never reuse them for a second challenge.
  *

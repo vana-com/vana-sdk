@@ -7,7 +7,8 @@ and ECIES wire formats the spec calls "existing").
 
 Stage 2 (post-quantum amendment, 2026-12-03): stage2() adds delegate ctHash records,
 the delegate-hybrid (secp256k1 + ML-KEM-768) KRS wrap, the hybrid release response,
-key_state v2 and the two-key ReleaseChallenge, from stage2pq/spec.md 4.1, 4.4-4.7,
+key_state v2 and the ReleaseChallenge with its bytes32 deviceKeysId (item 16, revised
+2026-12-14; the two-`bytes` type is withdrawn), from stage2pq/spec.md 4.1, 4.4-4.7,
 drk-spec.md items 11, 15, 16, 19-23 and stage2pq/vector-inputs.json. ML-KEM via kyber-py
 (FIPS 203 final), cross-checked against OpenSSL through `cryptography` when available.
 
@@ -33,9 +34,7 @@ from eth_keys import keys as eth_keys
 from eth_utils import keccak, to_checksum_address
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-INPUTS = os.path.join(
-    HERE, "..", "stage1", "vector-inputs.json"
-)
+INPUTS = os.path.join(HERE, "vector-inputs.stage1.json")
 
 
 def unhex(s: str) -> bytes:
@@ -222,7 +221,7 @@ def manual_eip712_digest(domain: dict, primary: str, type_str: str, encoded_fiel
 # --------------------------------------------------------------------------
 # Stage 2 primitives: ML-KEM-768 (FIPS 203 final, kyber-py) and the hybrid wrap
 # --------------------------------------------------------------------------
-INPUTS_STAGE2 = os.path.join(HERE, "..", "stage2pq", "vector-inputs.json")
+INPUTS_STAGE2 = os.path.join(HERE, "vector-inputs.json")
 
 DELEGATE_PREFIX = b"vana-drk-delegate/v1"
 HYBRID_ID_PREFIX = b"vana.drk.delegate-hybrid.v1"
@@ -478,9 +477,16 @@ def stage2(out, inp1, owner, owner20, owner_priv, drk, drk_id, drk_id16, code_no
         },
     }
 
-    # S5. ReleaseChallenge v2 ----------------------------------------------------------
+    # S5. ReleaseChallenge v2 (drk-spec item 16, deviceKeysId revision) ----------------
+    # The two device keys enter the typed data only through deviceKeysId, a bytes32 commitment
+    # keccak256("vana.drk.delegate-hybrid.v1" || ephemeralPub65 || ephemeralKemPub1184). The
+    # earlier two-key type (bytes ephemeralPub, bytes ephemeralKemPub) is withdrawn by item 16.
     rel_nonce = unhex(inp["releaseNonce16"])
     rel_exp = inp["releaseExp"]
+    assert len(rel_pub) == 65 and rel_pub[0] == 0x04 and len(dev_ek) == EK_LEN
+    device_keys_id = keccak(b"vana.drk.delegate-hybrid.v1" + rel_pub + dev_ek)  # recomputed inline
+    assert len(device_keys_id) == 32
+    assert device_keys_id == rel_id  # item 16: "the same 32 bytes as the release response id"
     rc_types = {
         "EIP712Domain": ks_types["EIP712Domain"],
         "ReleaseChallenge": [
@@ -489,24 +495,33 @@ def stage2(out, inp1, owner, owner20, owner_priv, drk, drk_id, drk_id16, code_no
             {"name": "delegateId", "type": "bytes32"},
             {"name": "nonce", "type": "bytes16"},
             {"name": "exp", "type": "uint64"},
-            {"name": "ephemeralPub", "type": "bytes"},
-            {"name": "ephemeralKemPub", "type": "bytes"},
+            {"name": "deviceKeysId", "type": "bytes32"},
         ],
     }
     rc_msg = {"owner": owner, "rootVer": root_ver, "delegateId": krs_hid, "nonce": rel_nonce,
-              "exp": rel_exp, "ephemeralPub": rel_pub, "ephemeralKemPub": dev_ek}
+              "exp": rel_exp, "deviceKeysId": device_keys_id}
     rc_sig = eip712_sign(owner_priv, {"types": rc_types, "primaryType": "ReleaseChallenge",
                                       "domain": domain, "message": rc_msg})
     rc_type_str = ("ReleaseChallenge(address owner,uint64 rootVer,bytes32 delegateId,bytes16 nonce,"
-                   "uint64 exp,bytes ephemeralPub,bytes ephemeralKemPub)")
+                   "uint64 exp,bytes32 deviceKeysId)")
     rc_fields = (owner20.rjust(32, b"\x00") + root_ver.to_bytes(32, "big") + krs_hid
                  + rel_nonce.ljust(32, b"\x00") + rel_exp.to_bytes(32, "big")
-                 + keccak(rel_pub) + keccak(dev_ek))
+                 + device_keys_id)  # bytes32: the raw word, not hashed again
+    assert len(rc_fields) == 6 * 32
     md, ds, hs = manual_eip712_digest(domain, "ReleaseChallenge", rc_type_str, rc_fields)
     assert hx(md) == rc_sig["digest"] and hx(hs) == rc_sig["hashStruct"]
     assert Account.recover_message(rc_sig["_signable"], signature=unhex(rc_sig["signature"])).lower() == owner
+    # Swapping either device key changes deviceKeysId and so the digest (item 16 verifier check).
+    other_ek, _ = mlkem_keygen(bytes(64))
+    swapped = keccak(b"vana.drk.delegate-hybrid.v1" + rel_pub + other_ek)
+    _, _, hs_swapped = manual_eip712_digest(domain, "ReleaseChallenge", rc_type_str,
+                                            rc_fields[:160] + swapped)
+    assert hs_swapped != hs
     del rc_sig["_signable"]
     out["s2_5_releaseChallengeV2"] = {
+        "deviceKeysId": hx(device_keys_id),
+        "deviceKeysIdPreimage": "vana.drk.delegate-hybrid.v1 || ephemeralPub65 || ephemeralKemPub1184"
+                                " (keys in s2_3_releaseResponse)",
         "eip712": {
             "domain": domain,
             "typeString": rc_type_str,
@@ -517,8 +532,7 @@ def stage2(out, inp1, owner, owner20, owner_priv, drk, drk_id, drk_id16, code_no
                 "delegateId": "0x" + hx(krs_hid),
                 "nonce": "0x" + hx(rel_nonce),
                 "exp": rel_exp,
-                "ephemeralPub": "0x" + hx(rel_pub),
-                "ephemeralKemPub": "0x" + hx(dev_ek),
+                "deviceKeysId": "0x" + hx(device_keys_id),
             },
             "encodedFields": hx(rc_fields),
             **rc_sig,
@@ -817,6 +831,7 @@ def main() -> None:
     assert Account.recover_message(rc_sig["_signable"], signature=unhex(rc_sig["signature"])).lower() == owner
     del rc_sig["_signable"]
     out["9_releaseChallenge"] = {
+        "_status": "withdrawn by drk-spec item 16 (single-key type); kept for history, not a live vector",
         "eip712": {
             "domain": domain,
             "typeString": rc_type_str,
@@ -846,6 +861,7 @@ def main() -> None:
     out_path = os.path.join(HERE, "ref-vectors.json")
     with open(out_path, "w") as f:
         json.dump(out, f, indent=2)
+        f.write("\n")
     print("wrote", out_path)
     print("all self-checks passed")
 

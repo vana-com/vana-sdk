@@ -101,7 +101,7 @@ async function transition(
 
 describe("key_state hash and signature (spec 4.5)", () => {
   it("publishes a schema-valid record with the real code wrap, then the KRS wrap", () => {
-    expect(fixture.version).toBe(3);
+    expect(fixture.version).toBe(4);
     expect(KeyStateSchema.parse(fixture.keyState.record)).toEqual(record);
     expect(record.wraps).toEqual([codeWrap, krsWrap]);
   });

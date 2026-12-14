@@ -243,3 +243,56 @@ capsule key did not.
     EIP-712 `encodedFields` strings: the uint256 word of rootVer = 1, and a run of zero padding
     across the nonce word and the exp word that happens to end in 06. These are ABI words, not
     keys; the required field-name grep returns 0.
+
+# ReleaseChallenge deviceKeysId (drk-spec item 16, revised 2026-12-14)
+
+Read items 16, 22 and 24 only. `s2_5_releaseChallengeV2` now signs
+`ReleaseChallenge(address owner,uint64 rootVer,bytes32 delegateId,bytes16 nonce,uint64 exp,bytes32 deviceKeysId)`
+and adds `deviceKeysId` (unprefixed) beside `eip712`; the two-`bytes` type it replaces is gone
+from the output, and `9_releaseChallenge` (the single-key type) is kept unchanged but carries
+`_status: withdrawn`. Every other key of ref-vectors.json is unchanged (leaf-path diff against
+the previous file). Housekeeping in the same pass: ref.py read its inputs from `../stage1/` and
+`../stage2pq/`, which no longer exist, so it now reads the two sibling files
+(`vector-inputs.stage1.json` for Stage 1, `vector-inputs.json` for Stage 2), and it writes a
+trailing newline so its output is byte-identical to the committed file. With only those two
+changes the previous ref-vectors.json was reproduced byte for byte before item 16 was applied.
+
+## Choices the text did not settle
+
+51. **deviceKeysId as bytes32**: the raw 32-byte keccak256 output is the field value and is placed
+    in the struct encoding as the 32-byte word itself (bytes32 is not hashed again). Item 16 says
+    "the same 32 bytes" and "`0x`-hex in the message", which this reading follows; it does not
+    say "encoded as the bytes32 word, not re-hashed", which is the one slip a port could make
+    when it migrates from the old `bytes` fields (which were keccak'd).
+52. **Domain string** `vana.drk.delegate-hybrid.v1`: ASCII, 27 bytes, no NUL terminator, no length
+    prefix and no separator before the key bytes, the same prefix as the item 19 wrap id (dots and
+    hyphen, unlike the `vana-drk-hybrid/v1` HKDF label). Keys: ephemeralPub65 = `04 || X || Y`,
+    ephemeralKemPub1184 = raw FIPS 203 encapsulation key, both raw bytes (not hex), in that order.
+53. **Same value as the release response id**: yes, by item 16's text; ref.py recomputes
+    deviceKeysId inline from the prefix and asserts it equals the item 22 `id` of
+    `s2_3_releaseResponse`. In the message it is `0x` + lowercase hex; in the response AAD the same
+    bytes are unprefixed lowercase hex. **FLAG**: the commitment reuses the wrap-id domain, so a
+    device key pair's deviceKeysId is by construction a valid delegate-hybrid holder id. That is
+    what makes it equal to the response id, but the spec does not say the reuse is intentional
+    rather than a missing separate label (e.g. `vana.drk.device-keys.v1`).
+54. **Message field order** is the type-string order, deviceKeysId last; `delegateId` remains the
+    KRS hybrid id (choice 43). Hex case inside the message never reaches the digest.
+55. **Release request body (FLAG, not emitted)**: item 16 says the body carries `ephemeralPub` and
+    `ephemeralKemPub` (`0x`-hex) "beside the struct fields and the signature" and not
+    `deviceKeysId`, but does not name the signature property, say whether the struct fields are
+    flat or nested, or whether `exp`/`rootVer` are JSON numbers or strings (uint64 exceeds 2^53).
+    No body vector is produced. Also unstated: whether the verifier must reject a compressed or
+    non-`04` ephemeralPub before recomputing (taken: yes, uncompressed only, as item 16 says
+    "65-byte uncompressed").
+56. **Negative check run**: replacing ephemeralKemPub by the key from an all-zero seed changes
+    deviceKeysId and so hashStruct (ref.py asserts it), the property item 16 relies on.
+
+## Observations
+
+- **Stale headline value in drk-spec.md**: the row "ReleaseChallenge EIP-712 digest (two ephemeral
+  keys) `31967e92...`" is the digest of the withdrawn two-`bytes` type (it is the old
+  `s2_5_releaseChallengeV2.eip712.digest`). Under the item 16 type the digest is
+  `b2ef9513a7b8c42978e99865151d45381f4b99c8c32bb2579bafacc3a3756b75`. The fixture-table line
+  for `drk-v1.protocol.json` still reads "two-key ReleaseChallenge digest".
+- README.md in this directory still describes the Hardhat keys (withdrawn by item 24) and tells
+  the reader to create `.venv` inside the repo.
